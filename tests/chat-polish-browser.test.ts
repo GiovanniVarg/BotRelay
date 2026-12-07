@@ -19,6 +19,7 @@ async function setup(page:Page, group=false){
   const direct:any[]=[{id:'own',conversationId:'c',role:'user',content:'My **brief** with https://example.com/brief',status:'complete',createdAt:date},{id:'internal',conversationId:'c',role:'user',origin:'task-continuation',content:'INTERNAL CONTROL PROMPT',status:'complete',createdAt:date},{id:'bot',conversationId:'c',role:'assistant',content:'## A clear answer\n\nA **useful** [reference](https://example.com/answer).\n\n- First\n- Second\n\n```ts\nconst ready = true;\n```',status:'complete',createdAt:date,runId:'r'}];
   const groupMessages:any[]=[{id:'g-own',roomId:'g',role:'user',authorName:'You',content:'Our **group brief** https://example.com/group',status:'complete',createdAt:date},{id:'g-bot',roomId:'g',agentId:'a',role:'assistant',authorName:'Mira',content:'A **shared** [reference](https://example.com/shared)',status:'complete',createdAt:date}];
   const posts:{path:string;body:any}[]=[],groupUploads:{path:string;body:any;attachment:any}[]=[],groupDrafts=new Map<string,any>();let uploads=0, failUpload=false;
+  const assignmentPosts:{path:string;body:any;assignment:any}[]=[],assignmentReceipts:any[]=[];
   await page.addInitScript(({group})=>{localStorage.setItem('relay.agent','a');if(group)localStorage.setItem('relay.room','g');(window as any).EventSource=class{addEventListener(){}close(){}};(window as any).SpeechRecognition=class{start(){}stop(){}abort(){}};},{group});
   await page.route('**/api/**',async route=>{
     const req=route.request(),path=new URL(req.url()).pathname.slice(4);let value:any={},status=200;
@@ -34,7 +35,16 @@ async function setup(page:Page, group=false){
     }else if(path==='/groups/g/attachments'&&req.method()==='GET')value=[...groupDrafts.values()];
     else if(path.includes('/attachments/')&&req.method()==='GET'){await route.fulfill({contentType:'image/png',body:png});return;}
     else if(path.endsWith('/attachments'))value=[];
-    else if(path==='/conversations/c/messages'){
+    else if(path==='/assignments'&&req.method()==='GET')value={assignments:assignmentReceipts};
+    else if(path==='/assignments'&&req.method()==='POST'){
+      const body=req.postDataJSON(),source={kind:group?'group':'conversation',id:group?'g':'c'};
+      assert.match(body.requestId,/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i);
+      assert.deepEqual(body.source,source);assert.equal(body.content,'@Sol: help');assert.deepEqual(body.attachmentIds,[]);assert.equal(body.replyToId??null,null);
+      const assignment={id:randomUUID(),requestId:body.requestId,source,agentId:other.id,taskId:randomUUID(),capsuleId:randomUUID(),createdAt:date,botName:other.name,state:'done',active:false,hasResult:false};
+      assignmentPosts.push({path,body,assignment});assignmentReceipts.push(assignment);
+      const message={id:randomUUID(),...(group?{roomId:'g',authorName:'You'}:{conversationId:'c'}),role:'user',origin:'human',content:body.content,createdAt:date,status:'complete'};
+      (group?groupMessages:direct).push(message);status=202;value={message,assignments:[assignment]};
+    }else if(path==='/conversations/c/messages'){
       const body=req.postDataJSON();posts.push({path,body});const n=posts.length;
       const inputMessage={id:'sent-'+n,conversationId:'c',role:'user',content:body.content,replyToId:body.replyToId,status:'complete',createdAt:date};
       const message={id:'answer-'+n,conversationId:'c',role:'assistant',content:'Received.',status:'complete',createdAt:date};direct.push(inputMessage,message);status=202;value={inputMessage,message,run:{...run,id:'run-'+n,messageId:message.id}};
@@ -45,7 +55,7 @@ async function setup(page:Page, group=false){
     else if(path.endsWith('/interactions'))value={interactions:[]};
     await route.fulfill({status,json:value});
   });
-  return {posts,groupUploads,get groupDraftCount(){return groupDrafts.size;},get uploads(){return uploads;},failUploads(){failUpload=true;}};
+  return {posts,assignmentPosts,assignmentReceipts,groupUploads,get groupDraftCount(){return groupDrafts.size;},get uploads(){return uploads;},failUploads(){failUpload=true;}};
 }
 
 async function pasteImage(composer:Locator){return composer.evaluate((element,bytes)=>{const data=new DataTransfer();data.items.add(new File([Uint8Array.from(bytes)],'clipboard.png',{type:'image/png'}));const event=new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true});element.dispatchEvent(event);return event.defaultPrevented;},Array.from(png));}
@@ -94,14 +104,14 @@ test('bot picker opens above direct and group composers, filters and selects wit
    await page.goto(vite.resolvedUrls!.local[0]);const input=page.getByRole('textbox',{name:group?'Discussion topic or follow-up':'Message Mira',exact:true}),picker=page.getByRole('listbox',{name:'Choose a bot'});await input.waitFor();
    await input.fill('mail@example.com');assert.equal(await picker.count(),0);
    await input.fill('@');await picker.waitFor();assert.equal(await picker.getByRole('option').count(),2);const box=await picker.boundingBox(),anchor=await input.boundingBox();assert.ok(box&&anchor&&box.y+box.height<=anchor.y,'picker opens upwards');
-   await input.press('ArrowDown');await input.press('Enter');assert.equal(await input.inputValue(),'@Sol: ');assert.equal(f.posts.length,0);assert.equal(await picker.count(),0);
-   await input.fill('Please ask @mi');await picker.getByRole('option').waitFor();assert.equal(await picker.getByRole('option').count(),1);await input.press('Tab');assert.equal(await input.inputValue(),'Please ask @Mira: ');assert.equal(f.posts.length,0);
+   await input.press('ArrowDown');await input.press('Enter');assert.equal(await input.inputValue(),'@Sol: ');assert.equal(f.posts.length,0);assert.equal(f.assignmentPosts.length,0);assert.equal(await picker.count(),0);
+   await input.fill('Please ask @mi');await picker.getByRole('option').waitFor();assert.equal(await picker.getByRole('option').count(),1);await input.press('Tab');assert.equal(await input.inputValue(),'Please ask @Mira: ');assert.equal(f.posts.length,0);assert.equal(f.assignmentPosts.length,0);
    await page.locator(group?'#message-g-g-bot':'#message-c-bot').getByRole('button',{name:'Reply to Mira',exact:true}).click();await input.fill('@');await picker.waitFor();await input.press('Escape');assert.equal(await picker.count(),0);assert.equal(await page.locator('.composer-reply').count(),1);await input.press('Escape');assert.equal(await page.locator('.composer-reply').count(),0);
-   await input.fill('@zebra');await picker.waitFor();assert.equal(await picker.getByRole('option').count(),0);await input.press('Enter');assert.equal(f.posts.length,0);await input.fill('@mi');await picker.waitFor();
-   await input.evaluate(el=>el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true,isComposing:true})));assert.equal(f.posts.length,0);assert.equal(await input.inputValue(),'@mi');
+   await input.fill('@zebra');await picker.waitFor();assert.equal(await picker.getByRole('option').count(),0);await input.press('Enter');assert.equal(f.posts.length,0);assert.equal(f.assignmentPosts.length,0);await input.fill('@mi');await picker.waitFor();
+   await input.evaluate(el=>el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true,isComposing:true})));assert.equal(f.posts.length,0);assert.equal(f.assignmentPosts.length,0);assert.equal(await input.inputValue(),'@mi');
    await picker.getByRole('option').click();assert.equal(await input.inputValue(),'@Mira: ');assert.equal(await input.evaluate(el=>document.activeElement===el),true);
    for(const theme of ['light','dark']){await page.evaluate(theme=>document.documentElement.dataset.theme=theme,theme);await page.setViewportSize({width:320,height:740});await input.fill('');await input.fill('@');await picker.waitFor();const b=await picker.boundingBox();assert.ok(b&&b.x>=0&&b.x+b.width<=320&&b.y>=0,'narrow picker remains reachable');await snapshot(page,'mentions-'+(group?'group':'direct')+'-'+theme);await input.press('Escape');}
-   await input.fill('@Sol: help');await input.press('Enter');await page.waitForFunction(()=>!document.querySelector('textarea')?.value);assert.equal(f.posts.length,1);assert.equal(f.posts[0].body.content,'@Sol: help');assert.deepEqual(errors,[]);await page.close();
+   await input.fill('@Sol: help');await input.press('Enter');await page.waitForFunction((element:HTMLElement|SVGElement|null)=>element instanceof HTMLTextAreaElement&&element.value==='',await input.elementHandle());assert.equal(f.assignmentPosts.length,1);const submitted=f.assignmentPosts[0];assert.equal(submitted.path,'/assignments');assert.equal(submitted.body.content,'@Sol: help');assert.match(submitted.body.requestId,/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i);assert.deepEqual(submitted.body.source,{kind:group?'group':'conversation',id:group?'g':'c'});assert.equal(submitted.assignment.requestId,submitted.body.requestId);assert.equal(submitted.assignment.agentId,other.id);assert.equal(submitted.assignment.botName,other.name);assert.deepEqual(submitted.assignment.source,submitted.body.source);assert.equal(f.posts.length,0,'Explicit assignments never fall back to an ordinary message or group run');await page.getByRole('article',{name:'Sol background task',exact:true}).waitFor();assert.deepEqual(errors,[]);await page.close();
   }
  }finally{await browser?.close();await vite.close();}
 });

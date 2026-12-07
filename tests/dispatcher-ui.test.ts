@@ -5,6 +5,10 @@ import {createServer} from 'vite';
 import {chromium,type Browser,type Page} from 'playwright';
 import {dispatcherFixtureSource} from './fixtures/dispatcher-ui.js';
 import type {DispatcherReceipt} from '../shared/dispatcher.js';
+import {randomUUID} from 'node:crypto';
+import {parseAssignmentMentions} from '../shared/assignment-mentions.js';
+import type {Assignment,AssignmentReceipt,AssignmentSubmit} from '../shared/chat-assignments.js';
+import type {AssignmentView} from '../client/AssignmentActivity.js';
 
 const sentinel='SYNTHETIC_GOD_PRIVATE_734819',secret='SYNTHETIC_GOD_CREDENTIAL_813743';
 const receipt=(n=1):DispatcherReceipt=>({submissionId:'submission-'+n,taskId:'task-'+n,agentId:'lead',status:'working',runId:'run-'+n,conversationId:'chat-'+n,selectionSource:'local',recoveryRequired:false,activeWork:true,interactionTargets:[]});
@@ -12,6 +16,9 @@ async function fixture(){
  const calls:{path:string;method:string;body:any;sensitive:boolean}[]=[],jobs=new Map<string,DispatcherReceipt>(),questions=new Map<string,any[]>();
  let mode:'accept'|'lost'|'late'|'recipient'|'reject'='accept',late:(()=>Promise<void>)|undefined,hideLookup=false;
  const drafts=new Map<string,any[]>();let fileSequence=0;
+ const assignments:Assignment[]=[],assignmentRequests=new Map<string,{input:AssignmentSubmit;receipt:AssignmentReceipt}>();
+ const roster=[{kind:'bot' as const,id:'lead',name:'Lead',role:'Builder'},{kind:'bot' as const,id:'worker',name:'Worker',role:'Reviewer'}];
+ const assignmentView=(item:Assignment):AssignmentView=>({...item,botName:roster.find(bot=>bot.id===item.agentId)!.name,state:'working',active:true,recoveryRequired:false,hasResult:false});
  const vite=await createServer({cacheDir:resolve('.data-browser-watch/dispatcher-vite-cache'),server:{port:0,host:'127.0.0.1'},logLevel:'error',plugins:[{name:'synthetic-dispatcher',resolveId(id){if(id==='/synthetic-dispatcher.tsx')return id;},load(id){if(id==='/synthetic-dispatcher.tsx')return dispatcherFixtureSource;}}]});let browser:Browser|undefined;
  try{
   await vite.listen();browser=await chromium.launch({headless:true,channel:process.env.RELAY_TEST_BROWSER_CHANNEL});const page=await browser.newPage(),errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));
@@ -21,6 +28,26 @@ async function fixture(){
    const send=(data:any,status=200)=>route.fulfill({status,contentType:'application/json',body:JSON.stringify(data)});
    const attachment=path.match(/^\/dispatcher\/drafts\/([^/]+)\/attachments(?:\/([^/?]+))?$/);
    if(attachment){const scope=attachment[1],items=drafts.get(scope)||[];if(method==='GET')return attachment[2]?route.fulfill({contentType:'text/plain',body:'synthetic file'}):send(items);if(method==='DELETE'){drafts.set(scope,items.filter(item=>item.id!==attachment[2]));return send({ok:true});}const item={id:'file-'+(++fileSequence),name:body.name,mimeType:body.mimeType,size:Buffer.from(body.base64,'base64').length,kind:body.mimeType.startsWith('image/')?'image':'document',sha256:'synthetic'};drafts.set(scope,[...items,item]);return send(item);}
+   if(path==='/assignments'&&method==='POST'){
+    const input=body as AssignmentSubmit;
+    assert.match(input.requestId,/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
+    assert.equal(input.source.kind,'boss');assert.match(input.source.id,/^[a-zA-Z0-9_-]{1,100}$/);
+    const prior=assignmentRequests.get(input.requestId);
+    if(prior){assert.deepEqual(input,prior.input);return send(prior.receipt);}
+    const parsed=parseAssignmentMentions(input.content,roster);assert.ok(parsed.bots.length);assert.ok(parsed.prompt);
+    assert.ok((input.attachmentIds||[]).every(id=>(drafts.get(input.source.id)||[]).some(item=>item.id===id)));
+    const accepted=parsed.bots.map(bot=>({id:randomUUID(),requestId:input.requestId,source:{...input.source},agentId:bot.id,taskId:randomUUID(),capsuleId:randomUUID(),createdAt:new Date().toISOString()}));
+    const receipt:AssignmentReceipt={assignments:accepted};assignments.push(...accepted);assignmentRequests.set(input.requestId,{input,receipt});drafts.set(input.source.id,[]);return send(receipt);
+   }
+   if(path.startsWith('/assignments?')&&method==='GET'){
+    const query=new URL('http://local'+path).searchParams;return send({assignments:assignments.filter(item=>item.source.kind===query.get('kind')&&item.source.id===query.get('id')).map(assignmentView)});
+   }
+   if(path.startsWith('/assignments/lookup/')&&method==='GET'){const prior=assignmentRequests.get(decodeURIComponent(path.split('/').at(-1)!));return prior?send(prior.receipt):send({error:'Unknown synthetic assignment'},404);}
+   if(path.startsWith('/assignments/')&&method==='GET'){
+    const id=decodeURIComponent(path.split('/')[2].split('?')[0]),item=assignments.find(item=>item.id===id);
+    if(!item)return send({error:'Unknown synthetic assignment'},404);
+    return send({assignment:assignmentView(item),result:{text:'',offset:0,end:0,total:0,truncated:false},events:[],localRuns:[],context:{selectedMessages:0,omittedMessages:0,characters:0,truncated:false}});
+   }
    if(path==='/dispatcher/submissions'&&method==='POST'){
     if(mode==='reject')return send({error:'Synthetic unsupported admission'},409);
     if(mode==='recipient'&&!body.agentId)return send({state:'needs-recipient',reason:'ambiguous',candidates:[{agentId:'worker',name:'Worker',role:'Reviewer'}]});
@@ -38,7 +65,7 @@ async function fixture(){
    return send({error:'Unknown synthetic endpoint'},404);
   });
   await page.goto(vite.resolvedUrls!.local[0]+'synthetic-dispatcher');await page.getByRole('textbox',{name:'Message Boss Chat'}).waitFor();
-  return {page,calls,jobs,questions,errors,setMode:(value:typeof mode)=>mode=value,setLookupHidden:(value:boolean)=>hideLookup=value,release:()=>late?.(),async close(){await browser?.close();await vite.close();}};
+  return {page,calls,jobs,questions,assignments,errors,setMode:(value:typeof mode)=>mode=value,setLookupHidden:(value:boolean)=>hideLookup=value,release:()=>late?.(),async close(){await browser?.close();await vite.close();}};
  }catch(error){await browser?.close();await vite.close();throw error;}
 }
 async function send(page:Page,text:string){await page.getByRole('textbox',{name:'Message Boss Chat'}).fill(text);await page.getByRole('button',{name:'Send to Boss Chat',exact:true}).click();}
@@ -146,7 +173,8 @@ test('stale and unknown explicit request references never fall back across jobs 
   await send(f.page,'first request');await f.page.getByText('Job1',{exact:true}).waitFor();f.questions.set('run-1',[question('run-1','old-question')]);f.jobs.set('task-1',{...f.jobs.get('task-1')!,interactionTargets:[{taskId:'task-1',agentId:'lead',runId:'run-1'}]});await f.page.getByText('Request1',{exact:true}).waitFor();await send(f.page,'blue');await f.page.getByText('Answer accepted by the assigned bot.').waitFor();
   await send(f.page,'new: second request');await f.page.getByText('Job2',{exact:true}).waitFor();f.jobs.set('task-1',{...f.jobs.get('task-1')!,status:'done',activeWork:false,interactionTargets:[]});f.questions.set('run-2',[question('run-2','second-question')]);f.jobs.set('task-2',{...f.jobs.get('task-2')!,interactionTargets:[{taskId:'task-2',agentId:'lead',runId:'run-2'}]});await f.page.getByText('Request2',{exact:true}).waitFor();
   const posts=()=>f.calls.filter(c=>c.method==='POST'&&c.path.includes('/interactions/'));
-  for(const text of ['Request1: stale cross-job answer','Request999: unknown answer','Job999: unknown job','@Unknown: unknown bot']){await send(f.page,text);await f.page.waitForTimeout(100);assert.equal(posts().length,1,text);await f.page.getByText(/That request reference is not current/).waitFor();}
+  for(const text of ['Request1: stale cross-job answer','Request999: unknown answer','Job999: unknown job']){await send(f.page,text);await f.page.waitForTimeout(100);assert.equal(posts().length,1,text);await f.page.getByText(/That request reference is not current/).waitFor();}
+  await send(f.page,'@Unknown: unknown bot');await f.page.getByText('Unknown assignment mention @Unknown:',{exact:true}).waitFor();assert.equal(posts().length,1);assert.equal(f.calls.filter(c=>c.method==='POST'&&c.path==='/assignments').length,0);
   f.questions.set('run-2-next',[question('run-2-next','current-question')]);f.jobs.set('task-2',{...f.jobs.get('task-2')!,runId:'run-2-next',interactionTargets:[{taskId:'task-2',agentId:'lead',runId:'run-2-next'}]});await f.page.getByText('Request3',{exact:true}).waitFor();await send(f.page,'Request2: stale changed-run answer');await f.page.getByText(/That request reference is not current/).waitFor();assert.equal(posts().length,1);assert.equal(f.calls.filter(c=>c.method==='POST'&&c.path==='/dispatcher/submissions').length,2);
   await send(f.page,'Request3: green');await f.page.getByText('Answer accepted by the assigned bot.').waitFor();assert.deepEqual(posts().at(-1)?.body,{decision:'allow',answers:{color:['green']}});assert.equal(posts().at(-1)?.path,'/runs/run-2-next/interactions/current-question');
   f.jobs.set('task-2',{...f.jobs.get('task-2')!,status:'done',activeWork:false,interactionTargets:[]});await f.page.getByText('Finished',{exact:true}).last().waitFor();await send(f.page,'Request999: no remaining question');await f.page.getByText(/That request reference is not current/).waitFor();assert.equal(f.calls.filter(c=>c.method==='POST'&&c.path==='/dispatcher/submissions').length,2);
@@ -169,14 +197,20 @@ test('unprefixed URLs, Windows paths and multi-question colon formats remain lit
 test('first-job bot mentions validate recipients while stale no-pending request references never submit',browserOnly,async()=>{
  const f=await fixture();try{
   await send(f.page,'Request999: stale answer');await f.page.getByText(/That request reference is not current/).waitFor();assert.equal(f.calls.filter(c=>c.method==='POST').length,0);
-  await send(f.page,'@Unknown: build something');await f.page.getByText(/That bot mention is ambiguous or unavailable/).waitFor();assert.equal(f.calls.filter(c=>c.method==='POST').length,0);
-  await send(f.page,'@Worker: build something');await f.page.getByText('Job1',{exact:true}).waitFor();const posts=f.calls.filter(c=>c.method==='POST'&&c.path==='/dispatcher/submissions');assert.equal(posts.length,1);assert.equal(posts[0].body.agentId,'worker');assert.equal(posts[0].body.prompt,'build something');
+  await send(f.page,'@Unknown: build something');await f.page.getByText('Unknown assignment mention @Unknown:',{exact:true}).waitFor();assert.equal(f.calls.filter(c=>c.method==='POST').length,0);
+  await send(f.page,'@Worker: build something');await f.page.getByRole('article',{name:'Worker background task'}).waitFor();
+  const posts=f.calls.filter(c=>c.method==='POST'&&c.path==='/assignments');assert.equal(posts.length,1);assert.equal(posts[0].body.content,'@Worker: build something');assert.equal(posts[0].body.source.kind,'boss');assert.equal(f.assignments[0].agentId,'worker');assert.equal(f.assignments[0].requestId,posts[0].body.requestId);assert.deepEqual(f.assignments[0].source,posts[0].body.source);assert.equal(f.calls.filter(c=>c.path==='/dispatcher/submissions').length,0);assert.deepEqual(f.errors,[]);
  }finally{await f.close();}
 });
 
 test('Boss picker assigns the selected bot and keeps pending recipient selection working',browserOnly,async()=>{
  const f=await fixture();try{
-  const input=f.page.getByRole('textbox',{name:'Message Boss Chat'}),picker=f.page.getByRole('listbox',{name:'Choose a bot'});await input.fill('@work');await picker.getByRole('option').waitFor();await input.press('Enter');assert.equal(await input.inputValue(),'@Worker: ');assert.equal(f.calls.filter(c=>c.path==='/dispatcher/submissions').length,0);await input.press('End');await input.press('a');await f.page.getByRole('button',{name:'Send to Boss Chat',exact:true}).click();await f.page.getByText('Job1',{exact:true}).waitFor();let posts=f.calls.filter(c=>c.path==='/dispatcher/submissions');assert.equal(posts.length,1);assert.equal(posts[0].body.agentId,'worker');assert.equal(posts[0].body.prompt,'a');
-  await f.page.getByRole('button',{name:'Reset Boss Chat view'}).click();f.setMode('recipient');await send(f.page,'Choose someone for this task');await f.page.getByRole('button',{name:'Assign to Worker'}).waitFor();await input.fill('@work');await picker.getByRole('option').waitFor();await input.press('Enter');await picker.waitFor({state:'detached'});await input.press('Enter');await f.page.getByText('Job1',{exact:true}).waitFor();posts=f.calls.filter(c=>c.path==='/dispatcher/submissions');assert.equal(posts.length,3);assert.equal(posts[2].body.agentId,'worker');assert.equal(posts[2].body.prompt,'Choose someone for this task');assert.deepEqual(f.errors,[]);
+  const input=f.page.getByRole('textbox',{name:'Message Boss Chat'}),picker=f.page.getByRole('listbox',{name:'Choose a bot'});
+  await input.fill('@work');await picker.getByRole('option').waitFor();await input.press('Enter');assert.equal(await input.inputValue(),'@Worker: ');assert.equal(f.calls.filter(c=>c.method==='POST').length,0);
+  await input.press('End');await input.press('a');await f.page.getByRole('button',{name:'Send to Boss Chat',exact:true}).click();await f.page.getByRole('article',{name:'Worker background task'}).waitFor();
+  const assignments=f.calls.filter(c=>c.method==='POST'&&c.path==='/assignments');assert.equal(assignments.length,1);assert.equal(assignments[0].body.content,'@Worker: a');assert.equal(f.assignments[0].agentId,'worker');assert.equal(f.assignments[0].requestId,assignments[0].body.requestId);assert.deepEqual(f.assignments[0].source,assignments[0].body.source);assert.equal(f.calls.filter(c=>c.path==='/dispatcher/submissions').length,0);
+  await f.page.getByRole('button',{name:'Reset Boss Chat view'}).click();f.setMode('recipient');await send(f.page,'Choose someone for this task');await f.page.getByRole('button',{name:'Assign to Worker'}).waitFor();
+  await input.fill('@work');await picker.getByRole('option').waitFor();await input.press('Enter');await picker.waitFor({state:'detached'});assert.equal(await input.inputValue(),'@Worker');assert.equal(f.calls.filter(c=>c.method==='POST'&&c.path==='/dispatcher/submissions').length,1);assert.equal(f.calls.filter(c=>c.method==='POST'&&c.path==='/assignments').length,1);
+  await input.press('Enter');await f.page.getByText('Job1',{exact:true}).waitFor();const posts=f.calls.filter(c=>c.method==='POST'&&c.path==='/dispatcher/submissions');assert.equal(posts.length,2);assert.equal(posts[1].body.agentId,'worker');assert.equal(posts[1].body.prompt,'Choose someone for this task');assert.equal(f.calls.filter(c=>c.method==='POST'&&c.path==='/assignments').length,1);assert.deepEqual(f.errors,[]);
  }finally{await f.close();}
 });

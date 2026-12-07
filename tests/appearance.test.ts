@@ -18,9 +18,11 @@ test('external first paint validates cache, survives denied storage, and synchro
   const root={dataset:{} as Record<string,string>,style:{} as Record<string,string>};let chrome='';
   runInNewContext(script,{localStorage:{getItem(){if(denied)throw Error('blocked');return value;}},window:{matchMedia:()=>({matches:systemDark})},document:{documentElement:root,querySelector:()=>({setAttribute:(_key:string,value:string)=>{chrome=value;}})}});
   const expected=resolveAppearance(denied?'system':normalizeAppearance(value),systemDark);
-  assert.equal(root.dataset.theme,expected);assert.equal(root.style.colorScheme,expected);assert.equal(chrome,expected==='dark'?'#1c201e':'#f7f5ef');
+  assert.equal(root.dataset.theme,expected);assert.equal(root.style.colorScheme,expected);assert.equal(chrome,expected==='dark'?'#17191c':'#fafbfc');
  }
  const html=readFileSync(new URL('../client/index.html',import.meta.url),'utf8');
  assert.ok(html.indexOf('src="/appearance-init.js"')<html.indexOf('src="/main.tsx"'));
+ assert.deepEqual(html.match(/<meta name="theme-color"[^>]*>/g),['<meta name="theme-color" content="#fafbfc"/>']);
+ assert.ok(html.indexOf('name="theme-color"')<html.indexOf('src="/appearance-init.js"'));
  assert.match(html,/<script src="\/appearance-init\.js"><\/script>/);
 });

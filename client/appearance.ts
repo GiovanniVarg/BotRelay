@@ -12,7 +12,7 @@ export function applyAppearance(preference:Appearance):void{
  preference=normalizeAppearance(preference);
  const theme=resolveAppearance(preference,typeof matchMedia==='function'&&matchMedia(query).matches);
  document.documentElement.dataset.theme=theme;document.documentElement.style.colorScheme=theme;
- document.querySelector('meta[name="theme-color"]')?.setAttribute('content',getComputedStyle(document.documentElement).getPropertyValue('--canvas').trim()||(theme==='dark'?'#1c201e':'#f7f5ef'));
+ document.querySelector('meta[name="theme-color"]')?.setAttribute('content',getComputedStyle(document.documentElement).getPropertyValue('--canvas').trim()||(theme==='dark'?'#17191c':'#fafbfc'));
  try{localStorage.setItem(APPEARANCE_KEY,preference);}catch{}
  window.dispatchEvent(new Event('relay:appearance'));
 }
