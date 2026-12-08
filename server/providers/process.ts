@@ -1,5 +1,6 @@
 import {canonicalConversation} from '../context-wire.js';
-import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, execFile, type ChildProcessWithoutNullStreams, type ExecFileException } from 'node:child_process';
+import { setTimeout as pause } from 'node:timers/promises';
 import { access, mkdir, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
@@ -103,16 +104,88 @@ export class JsonLines {
   }
 }
 
+const windowsClosed = (child: ChildProcessWithoutNullStreams) => child.exitCode !== null || child.signalCode !== null;
+type WindowsKillFailure = Pick<ExecFileException, 'code' | 'killed'> & { signal?: NodeJS.Signals | null; stdout: string; stderr: string };
+type TaskkillEntry = { pid: number; parent?: number; success: boolean };
+const taskkillSuccess = /^SUCCESS: The process with PID (\d+)(?: \(child process of PID (\d+)\))? has been terminated\.$/;
+const taskkillFailure = /^ERROR: The process with PID (\d+)(?: \(child process of PID (\d+)\))? could not be terminated\.$/;
+const taskkillReasons = new Set([
+  'Reason: Access is denied.',
+  'Reason: The operation attempted is not supported.',
+  'Reason: There is no running instance of the task.',
+]);
+const taskkillLines = (output: string) => output.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+const taskkillPid = (value: number) => Number.isInteger(value) && value > 0 && value <= 0xffffffff;
+
+function reportedWindowsTree(root: number, stdout: string, stderr: string): number[] | undefined {
+  if (Buffer.byteLength(stdout) + Buffer.byteLength(stderr) > 64 * 1024) return;
+  const successes = taskkillLines(stdout);
+  const errors = taskkillLines(stderr);
+  if (errors.length === 0 || errors.length % 2 !== 0 || successes.length + errors.length / 2 > 512) return;
+
+  const entries = new Map<number, TaskkillEntry>();
+  const add = (match: RegExpMatchArray | null, success: boolean) => {
+    if (!match) return false;
+    const pid = Number(match[1]);
+    const parent = match[2] === undefined ? undefined : Number(match[2]);
+    if (!taskkillPid(pid) || (parent !== undefined && !taskkillPid(parent)) || entries.has(pid)) return false;
+    entries.set(pid, { pid, parent, success });
+    return true;
+  };
+  for (const line of successes) if (!add(line.match(taskkillSuccess), true)) return;
+  for (let index = 0; index < errors.length; index += 2) {
+    if (!add(errors[index].match(taskkillFailure), false) || !taskkillReasons.has(errors[index + 1])) return;
+  }
+
+  const rootEntry = entries.get(root);
+  if (!rootEntry?.success || rootEntry.parent !== undefined && entries.has(rootEntry.parent)) return;
+  const parents = new Set([...entries.values()].map(entry => entry.parent));
+  for (const entry of entries.values()) {
+    if (!entry.success && parents.has(entry.pid)) return;
+    const seen = new Set<number>();
+    let current: TaskkillEntry | undefined = entry;
+    while (current && current.pid !== root && !seen.has(current.pid)) {
+      seen.add(current.pid);
+      current = current.parent === undefined ? undefined : entries.get(current.parent);
+    }
+    if (current?.pid !== root) return;
+  }
+  return [...entries.keys()];
+}
+
+// Reconcile the OS-reported tree only after every listed PID is absent. The bounded wait
+// is for the owned root's Node exit notification, not for any listed process to exit.
+export async function confirmWindowsTaskkillDrain(failure: WindowsKillFailure, root: number,
+  rootExited: () => boolean, probe: (pid: number) => unknown = pid => process.kill(pid, 0), timeoutMs = 1000): Promise<boolean> {
+  if (typeof failure.code !== 'number' || !Number.isSafeInteger(failure.code) || failure.code <= 0
+    || failure.killed || failure.signal) return false;
+  const pids = reportedWindowsTree(root, failure.stdout, failure.stderr);
+  if (!pids) return false;
+  const deadline = performance.now() + timeoutMs;
+  do {
+    const absent = pids.map(pid => {
+      try { probe(pid); return false; }
+      catch (error) { return (error as NodeJS.ErrnoException)?.code === 'ESRCH'; }
+    });
+    if (absent.includes(false)) return false;
+    if (rootExited()) return true;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return false;
+    await pause(Math.min(25, remaining));
+  } while (true);
+}
+
 export async function killOwned(child: ChildProcessWithoutNullStreams): Promise<void> {
   const pid = child.pid;
   if (!pid || !Number.isSafeInteger(pid) || pid <= 0 || child.exitCode !== null || child.signalCode !== null) return;
   if (process.platform === 'win32') {
-    const failed = await new Promise<boolean>(done => execFile(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'),
-      ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, error => done(Boolean(error))));
-    if (failed && child.exitCode === null && child.signalCode === null) {
-      child.kill('SIGKILL');
-      throw providerOutcomeUnknown('The operating system refused provider process-tree termination');
-    }
+    const failure = await new Promise<WindowsKillFailure | null>(done => execFile(
+      join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(pid), '/T', '/F'],
+      { windowsHide: true, timeout: 5000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) =>
+        done(error ? { code: error.code, killed: error.killed, signal: error.signal, stdout, stderr } : null)));
+    if (!failure || await confirmWindowsTaskkillDrain(failure, pid, () => windowsClosed(child))) return;
+    if (!windowsClosed(child)) child.kill('SIGKILL');
+    throw providerOutcomeUnknown('The operating system refused provider process-tree termination');
   } else {
     try { process.kill(-pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
   }

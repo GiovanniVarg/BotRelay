@@ -167,13 +167,13 @@ test('Claude full context goes through stdin and never appears on the command li
 test('real cancellation terminates the owned process and its descendant without inference', async () => {
   const controller = new AbortController();
   let descendant = 0;
-  const source = `const {spawn}=require('node:child_process'); const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true}); process.stdout.write(JSON.stringify({pid:c.pid})+'\\n'); setInterval(()=>{},1000);`;
+  const source = `const {spawn}=require('node:child_process'); const c=spawn(process.execPath,['-e','setTimeout(()=>process.exit(0),20000)'],{stdio:'ignore',windowsHide:true}); process.stdout.write(JSON.stringify({pid:c.pid})+'\\n'); setTimeout(()=>process.exit(0),20000);`;
   const job = new OwnedProcess({ file: process.execPath, args: [] }, ['-e', source], process.cwd(), childEnvironment(), 5,
     value => { descendant = value.pid; controller.abort(); }, controller.signal);
   await assert.rejects(job.finished, /cancelled/);
   await job.stop();
   assert.ok(descendant > 0);
-  assert.throws(() => process.kill(descendant, 0), /ESRCH|EPERM|not found|no such process/i);
+  assert.throws(() => process.kill(descendant, 0), { code: 'ESRCH' });
 });
 test('Codex filters foreign threads/turns, buffers early events and deduplicates final items', async () => {
   const deltas: string[] = [];
