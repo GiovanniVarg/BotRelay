@@ -3,7 +3,7 @@ import type {CapabilityRequirementFields} from '../../shared/capabilities.js';
 import type {RouteCapabilityContext} from '../router.js';
 import { isActiveProviderId } from '../../shared/types.js';
 import type { Agent, GroupRun, ProviderRequest, ProviderResult, ProviderState, RouteDecision, RunMode, Settings } from '../../shared/types.js';
-import { enabledModels, permitted, validateManual } from '../router.js';
+import { enabledModels, permitted, usesTypedRouting, validateManual } from '../router.js';
 import { Runs } from '../runs.js';
 import { Store } from '../store.js';
 import {fileSources,selectReferenceMessages} from '../context-pack.js';
@@ -65,7 +65,7 @@ export class DelegationCalls {
     const inputRevision=context.inputRevision?.();
     const assertFresh=()=>{if(inputRevision!==context.inputRevision?.())throw new Error('Human guidance changed while the lead waited to dispatch. No stale lead input was sent; start a new task to include the saved guidance.');};
     const requirements:CapabilityRequirementFields=images?.length?{requiredInputModalities:['image']}:{};
-    const route = await this.route(context, agent, context.settings.routingClassifier === 'typesafe' ? context.routingTask ?? '' : history.at(-1)?.content ?? '', 'chat',false,requirements);
+    const route = await this.route(context, agent, usesTypedRouting(context.settings.routingClassifier) ? context.routingTask ?? '' : history.at(-1)?.content ?? '', 'chat',false,requirements);
     assertFresh();
     const expectedAccount = this.expected(context, route.provider, route.model, agent.routeMode === 'auto',this.runs.capabilityContext('chat',undefined,agent.id,requirements,'group',[]),route.accountId);
     context.run.moderatorRoute = route; context.run.modelCalls++; context.run.status = 'running'; context.update();

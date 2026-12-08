@@ -224,6 +224,7 @@ function claudeNativeFixture(requests: any[] = [], overrides: { auth?: Record<st
     assert.equal(env.CLAUDE_CODE_SDK_READS_SESSION_STATE, '1');
     assert.equal(args[args.indexOf('--permission-mode') + 1], 'manual');
     assert.equal(args[args.indexOf('--permission-prompts') + 1], 'host');
+    assert.equal(args[args.indexOf('--permission-prompt-tool') + 1], 'stdio');
     assert.equal(args[args.indexOf('--append-system-prompt') + 1], baseRequest.instructions);
     assert.equal(args.includes('--system-prompt'), false); assert.equal(args.includes('--allowedTools'), false);
     assert.equal(args.includes('--safe-mode'), false); assert.equal(args.includes('--disable-slash-commands'), false);
@@ -284,6 +285,16 @@ test('native Claude launches the official CLI with native prompt/tools and bridg
     assert.equal(result.text, 'Native Claude finished.'); assert.equal(fixture.prompts(), 1); assert.equal(fixture.launches(), 2);
     assert.deepEqual(fixture.replies[0].response.response, decision === 'allow' ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: 'The user declined this request.' });
   }
+});
+
+test('native Claude forwards a Write permission to the host and preserves its exact input', async () => {
+  const input = { file_path: 'snake.py', content: 'print("snake")\n' };
+  const { fixture } = await runClaude([{ subtype: 'can_use_tool', tool_name: 'Write', input }], async prompt => {
+    assert.equal(prompt.title, 'Claude: Write');
+    assert.deepEqual(JSON.parse(prompt.details!), input);
+    return { decision: 'allow' };
+  });
+  assert.deepEqual(fixture.replies[0].response.response, { behavior: 'allow', updatedInput: input });
 });
 
 test('native Claude AskUserQuestion returns answers under exact question text and preserves multiple selections', async () => {

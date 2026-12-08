@@ -65,7 +65,7 @@ export interface RouteEvidenceSummary {
  candidateCount:number; candidatesWithSamples:number; sampleCount:number; selectedSamples:number;
  independentOutcome:'unknown'; window:'all-retained-current-account'; firstObservedAt:string|null; lastObservedAt:string|null;
 }
-export interface RouteDecision { accountId?:string; provider: ProviderId; model: string; reason: string; strategy: 'manual' | 'direct' | 'classifier'; evidence?:RouteEvidenceSummary; classifier?: { provider: 'typesafe' | 'openai'; model: string; usage?: { inputTokens: number; outputTokens: number } }; }
+export interface RouteDecision { accountId?:string; provider: ProviderId; model: string; reason: string; strategy: 'manual' | 'direct' | 'classifier'; evidence?:RouteEvidenceSummary; classifier?: { provider: 'kev' | 'typesafe' | 'openai'; model: string; usage?: { inputTokens: number; outputTokens: number } }; }
 export interface ContextDiagnostics {
   localReuse?:{kind:'extractive-pack'|'committed-native-references';referenceCharacters:number;referencesIncluded:number;referencesOmitted:number;reusedReferenceMessages?:number;avoidedReferenceCharacters?:number};
   version:1; mode:'reconstructed'|'windowed'|'native-resumed'; characters:number; budget:number;
@@ -116,7 +116,9 @@ export interface ModelPreferences { defaultModel: string; allowedModels: string[
 export interface ProviderState extends ProviderConnection { billing: BillingConfig; modelPreferences: ModelPreferences; }
 export type Appearance = 'light' | 'dark' | 'system';
 export type ResolvedAppearance = 'light' | 'dark';
-export interface Settings { appearance?: Appearance; maxRunSeconds: number; maxModelCalls: number; openaiDefaultModel: string; maxWorkSeconds?: number; routingClassifier?: 'typesafe' | 'openai' | 'rules'; }
+export const KEV_DEFAULT_ENDPOINT = 'http://127.0.0.1:8009';
+export const KEV_DEFAULT_MODEL = 'kev-latest';
+export interface Settings { appearance?: Appearance; maxRunSeconds: number; maxModelCalls: number; openaiDefaultModel: string; maxWorkSeconds?: number; routingClassifier?: 'kev' | 'typesafe' | 'openai' | 'rules'; kevEndpoint?:string; kevModel?:string; }
 export interface TelegramStatus { configured: boolean; enabled: boolean; botUsername: string; allowedUserId: number | null; running: boolean; error: string | null; }
 export interface Bootstrap {
   agents: Agent[]; conversations: Conversation[]; rooms: GroupRoom[]; providers: ProviderState[]; settings: Settings;

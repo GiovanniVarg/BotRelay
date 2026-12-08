@@ -396,7 +396,9 @@ export class ClaudeAdapter implements ProviderAdapter {
     const env = this.environment(); env.CLAUDE_CODE_SDK_READS_SESSION_STATE = '1';
     try {
     job = new OwnedProcess(command, [...CLAUDE_AGENT_ARGS, ...(bridge ? ['--mcp-config', JSON.stringify(bridge.mcpConfig), '--allowedTools', bridge.toolNames.join(',')] : []), '--no-session-persistence', '--include-partial-messages', '--input-format', 'stream-json', '--output-format', 'stream-json',
-      '--verbose', '--permission-mode', 'manual', '--permission-prompts', 'host', '--tools', 'default', '--model', imageModel ?? request.model,
+      // Host enables permission prompts and stdio routes them to this control channel.
+      '--verbose', '--permission-mode', 'manual', '--permission-prompts', 'host', '--permission-prompt-tool', 'stdio',
+      '--tools', 'default', '--model', imageModel ?? request.model,
       '--append-system-prompt', request.instructions, '-p'], cwd, env, request.maxSeconds, value => {
         try { control.accept(value); } catch (error) { bridge?.revoke(); throw error; }
       }, signal, this.options.launcher, this.options.kill);

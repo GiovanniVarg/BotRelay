@@ -149,7 +149,7 @@ export class Store {
     const rows = this.db.prepare("SELECT rowid AS rowid,data FROM records WHERE kind='group-message' AND json_extract(data,'$.roomId')=? AND json_extract(data,'$.status')='complete' ORDER BY rowid DESC").iterate(roomId);
     for (const row of rows) yield { order: row.rowid as number, message: JSON.parse(row.data as string) as GroupMessage };
   }
-  settings(): Settings { const saved=this.get<{ id: string; value: Settings }>('config', 'settings')?.value; return { maxRunSeconds: 180, maxModelCalls: 3, openaiDefaultModel: '', maxWorkSeconds: 900, routingClassifier: 'openai', ...saved, appearance: saved?.appearance==='light'||saved?.appearance==='dark'?saved.appearance:'system' }; }
+  settings(): Settings { const saved=this.get<{ id: string; value: Settings }>('config', 'settings')?.value; return { maxRunSeconds: 180, maxModelCalls: 3, openaiDefaultModel: '', maxWorkSeconds: 900, ...saved, routingClassifier: saved?.routingClassifier ?? (saved ? 'openai' : 'rules'), appearance: saved?.appearance==='light'||saved?.appearance==='dark'?saved.appearance:'system' }; }
   private migrateLegacyModelPreferences(): void {
     if (this.get('config', 'models-openai')) return;
     const legacyDefault = this.settings().openaiDefaultModel;

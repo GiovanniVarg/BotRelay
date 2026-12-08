@@ -17,6 +17,8 @@ import {IntegrationCredentials,KnownSecrets} from './integration-credentials.js'
 import {SecretVault} from './secret-vault.js';
 import {TypeSafeIntegration,type TypeSafeOptions,type SecretVaultLike} from './typesafe.js';
 import {typesafeApi} from './typesafe-api.js';
+import {Kev,type KevRuntime} from './kev.js';
+import {ManagedKevRuntime} from './kev-runtime.js';
 import {McpConnections} from './mcp-connections.js';
 import { isActiveProviderId } from '../shared/types.js';
 import { createServer as nativeServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -64,7 +66,7 @@ const modeValue = (value: unknown): RouteMode => { if (value !== 'auto' && !isAc
 const chatModeValue = (value: unknown): ChatMode => { if (value !== 'chat' && value !== 'work' && value !== 'auto' && value !== 'agent') throw new HttpError(400, 'Mode must be chat, work, auto or agent'); return value; };
 const boolValue = (value: unknown, name: string) => { if (typeof value !== 'boolean') throw new HttpError(400, `${name} must be true or false`); return value; };
 function sendJSON(res: ServerResponse, status: number, value: unknown) { if (res.writableEnded) return; res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); }
-export interface AppOptions { secretVault?:SecretVaultLike; typesafeOptions?:Pick<TypeSafeOptions,'fetch'|'now'|'timeoutMs'>; dataDir?: string; adapters?: Record<ProviderId, ProviderAdapter>; accountAdapterFactory?:ConstructorParameters<typeof ProviderAccounts>[2]['createAdapters']; clientDir?: string; port?: number; telegramFetch?: typeof fetch; telegramPollSeconds?: number; herdr?: DelegationHost; browserOptions?: BrowserOptions; terminalOptions?:Pick<TerminalOptions,'shells'|'preparePty'|'stopMs'|'sweepMs'>; taskPollMs?: number; installDirectory?:string; harnessWorkspacesDirectory?:string; restartForUpdate?:()=>Promise<void>; networkOptions?:ConstructorParameters<typeof NetworkAccess>[4]; }
+export interface AppOptions { secretVault?:SecretVaultLike; typesafeOptions?:Pick<TypeSafeOptions,'fetch'|'now'|'timeoutMs'>; kevRuntime?:KevRuntime; dataDir?: string; adapters?: Record<ProviderId, ProviderAdapter>; accountAdapterFactory?:ConstructorParameters<typeof ProviderAccounts>[2]['createAdapters']; clientDir?: string; port?: number; telegramFetch?: typeof fetch; telegramPollSeconds?: number; herdr?: DelegationHost; browserOptions?: BrowserOptions; terminalOptions?:Pick<TerminalOptions,'shells'|'preparePty'|'stopMs'|'sweepMs'>; taskPollMs?: number; installDirectory?:string; harnessWorkspacesDirectory?:string; restartForUpdate?:()=>Promise<void>; networkOptions?:ConstructorParameters<typeof NetworkAccess>[4]; }
 /** Keep existing databases discoverable without moving private profiles or choosing between two stores. */
 export function defaultDataDir(override: string | undefined = undefined, home = homedir(), cwd = process.cwd()): string {
   if (override !== undefined) return resolve(cwd, override);
@@ -84,11 +86,15 @@ export function createApp(options: AppOptions = {}) {
   let startupPromise:Promise<boolean>|undefined;
   let listenPromise:Promise<number>|undefined;
   const dataDir = options.dataDir ?? defaultDataDir(process.env.RELAY_DATA_DIR);
+  const moduleDirectory=dirname(fileURLToPath(import.meta.url));
+  const installDirectory=options.installDirectory??(basename(dirname(moduleDirectory))==='dist'?resolve(moduleDirectory,'../..'):resolve(moduleDirectory,'..'));
   const startupHeld=()=>!!(process.env.RELAY_UPDATE_HOLD&&existsSync(process.env.RELAY_UPDATE_HOLD));
   const store = new Store(dataDir,{deferRecovery:startupHeld()}); const scheduler = new InferenceScheduler(2, store);
   const nativeAdapters=options.adapters??createAdapters(dataDir);
   const accounts=new ProviderAccounts(store,nativeAdapters,{createAdapters:options.accountAdapterFactory??createAdapters,onDefaultInspect:state=>{runs.states=runs.states.map(previous=>previous.id===state.id?state:previous);}});
   const runs = new Runs(store, scheduleAdapters(accounts.adapters(), scheduler)); runs.accounts=accounts;
+  const kevRuntime = options.kevRuntime ?? new ManagedKevRuntime(store.dataDir, installDirectory);
+  const kev = new Kev(() => store.settings(), { ensureReady: (config,signal) => kevRuntime.ensureReady(config,signal) });
   const providerRecovery = new ProviderRecovery(store, scheduler, (runId, provider) => reconcileProviderCall(dataDir, runId, provider));
   const herdr = options.herdr ?? new HerdrHost(dataDir); const delegations = new Delegations(store, runs, herdr, scheduler,{deferRecovery:startupHeld(),reconcileProvider:id=>providerRecovery.reconcile(id)});
   const groups = new Groups(store, runs, delegations);
@@ -100,7 +106,9 @@ export function createApp(options: AppOptions = {}) {
   const send=(res:ServerResponse,status:number,value:unknown)=>sendJSON(res,status,typesafe.redact(managedSecrets.redact(value)));
   const secureCapture=new IntegrationCapture({interactions:runId=>runs.pendingInteractions(runId),answer:(runId,id,answer)=>runs.answerInteraction(runId,id,answer),remember:token=>managedSecrets.add(token)});
   runs.guardInteractionText=(runId,text)=>{typesafe.guardText(runId,text);secureCapture.guardText(runId,text);};runs.guardInteractionAnswer=(runId,interactionId,value)=>{typesafe.guardAnswer(runId,interactionId,value);secureCapture.guardAnswer(runId,interactionId,value);};runs.redactText=text=>typesafe.redact(managedSecrets.redact(text));runs.redactStream=()=>managedSecrets.stream();
-  runs.routingDecision=(signal,value)=>typesafe.decide({signal,isActive:()=>!signal.aborted},value);
+  runs.routingDecision=(signal,value,classifier)=>classifier === 'kev'
+    ? kev.decide(signal,value)
+    : typesafe.decide({signal,isActive:()=>!signal.aborted},value);
   const security = new Security(options.port ?? validPort(process.env.PORT ?? '3210'));
   let networkAccess:NetworkAccess|undefined;
   const terminals=new Terminals({...options.terminalOptions,ownerAlive:owner=>[...security.sessions.values()].some(session=>session===owner&&Date.now()-session.touched<=86400000),assertAvailable:()=>{if(closing)throw new HttpError(503,'Relay is closing');updates.assertAvailable();if(updates.pending())throw new HttpError(503,'A Relay activation is queued. Close the terminal session to continue.');},resolveCwd:async agentId=>{const agent=agentId?store.get<Agent>('agent',agentId):undefined;if(agentId&&!agent)throw new HttpError(404,'Terminal context bot not found');const workspace=agent?.workspace;return {cwd:await terminalCwd(workspace?.trim()?workspace:homedir()),context:agent?.name??null};}});
@@ -148,8 +156,6 @@ export function createApp(options: AppOptions = {}) {
     checkStatus:check=>checkJobs.requestStatus(check),
   },{pollMs:options.taskPollMs,hostInstanceId:instanceId,deferRecovery:!!(process.env.RELAY_UPDATE_HOLD&&existsSync(process.env.RELAY_UPDATE_HOLD))});
   const mcp=new McpConnections(store,{credentials,blockedOrigins:()=>[`http://127.0.0.1:${security.port}`,`http://localhost:${security.port}`,...(networkAccess?.status().url?[networkAccess.status().url!]:[]),...(networkAccess?.status().controllerOrigins??[])]});
-  const moduleDirectory=dirname(fileURLToPath(import.meta.url));
-  const installDirectory=options.installDirectory??(basename(dirname(moduleDirectory))==='dist'?resolve(moduleDirectory,'../..'):resolve(moduleDirectory,'..'));
   const changes=new HarnessChanges({installDirectory,dataDirectory:dataDir,...(options.harnessWorkspacesDirectory?{workspacesDirectory:options.harnessWorkspacesDirectory}:{})});
   const checkJobs:HarnessCheckJobs=new HarnessCheckJobs(store,changes,tasks,instanceId);
   runs.settled=(run,remainingMilliseconds)=>tasks.checkRunSettled(run,remainingMilliseconds);
@@ -162,12 +168,22 @@ export function createApp(options: AppOptions = {}) {
   runs.taskBudget=runId=>tasks.budgetForRun(runId);runs.reserveTaskCall=runId=>tasks.reserveCall(runId);
   runs.outcomeReporting={context:(runId,answer)=>tasks.outcomeContext(runId,answer),begin:runId=>tasks.beginOutcomeReporting(runId),reserve:(runId,lease)=>tasks.reserveOutcomeReporting(runId,lease),assert:(runId,lease)=>tasks.assertOutcomeReporting(runId,lease),report:(runId,lease,value)=>tasks.reportReconciledOutcome(runId,lease,value),settle:(runId,lease,remaining)=>tasks.settleOutcomeReporting(runId,lease,remaining)};
   runs.taskQueueWait=runId=>tasks.beginQueueWait(runId);
-  const appControls = new AppControls(store,{secureCapture,dataDirectory:dataDir,runs,groups,tasks,knowledge,capabilities,browser,artifacts,routing,mcp,telegram,herdr,delegations,scheduler,activeCount:()=>runs.activeCount()+delegations.active.size+scheduler.listQuarantines().length+runs.attachments.count()});
+  const appControls = new AppControls(store,{secureCapture,dataDirectory:dataDir,runs,groups,tasks,knowledge,capabilities,browser,artifacts,routing,kev,mcp,telegram,herdr,delegations,scheduler,activeCount:()=>runs.activeCount()+delegations.active.size+scheduler.listQuarantines().length+runs.attachments.count()});
   const appActions = new AppActions(store,groups,()=>runs.refresh(),appControls); runs.appActions=appActions;appActions.redact=value=>typesafe.redact(managedSecrets.redact(value));
   const toolkit = new AgentToolkit(store,appActions,tasks,knowledge,browser,artifacts,mcp,{changes,initialize:initializeChanges,assertAvailable:()=>updates.assertAvailable(),updates,checkJobs,ensureBrowserGrant:agentId=>{if(!capabilities.browserGrant(agentId).enabled)capabilities.setBrowserGrant(agentId,true);}},typesafe);
   toolkit.redact=value=>managedSecrets.redact(typesafe.redact(value));
   tasks.redact=value=>managedSecrets.redact(typesafe.redact(value));
   const dispatcherAvailable=()=>{if(closing)throw new HttpError(503,'Relay is closing');updates.assertAvailable();if(listenPromise&&!providerRecoveryReady)throw new HttpError(503,'Provider cleanup recovery is still checking');if(updates.pending())throw new HttpError(503,'Relay activation is queued');};
+  function dispatcherSelector() {
+    const classifier = store.settings().routingClassifier;
+    if (classifier === 'kev') return { source: 'kev' as const, ...kev.config() };
+    if (classifier === 'typesafe') {
+      const status = typesafe.status();
+      if (status.configured && status.enabled && status.available) {
+        return { source: 'jev' as const, model: status.model, validatedAt: status.validatedAt };
+      }
+    }
+  }
   function dispatcherCandidate(agent:Agent,prompt:string,requirementInput:CapabilityRequirementFields={}):DispatcherCandidate {
     const requirements:CapabilityRequirementFields={...(requirementInput.requiredCapabilities?{requiredCapabilities:requirementInput.requiredCapabilities}:{}),...(requirementInput.requiredInputModalities?{requiredInputModalities:requirementInput.requiredInputModalities}:{})};
     dispatcherAvailable();
@@ -179,17 +195,17 @@ export function createApp(options: AppOptions = {}) {
     const resolutions=runs.accountProviders(agent.accountId).flatMap(provider=>enabledModels(provider).flatMap(model=>{if(agent.routeMode!=='auto'&&agent.model&&model.id!==agent.model)return [];try{validateManual([provider],agent.routeMode,agent.routeMode==='auto'?'':agent.model,mode==='agent'&&!!workspace,context,agent.accountId);const resolution=resolveCapabilities({...context,provider:provider.id,model});return resolution.eligible?[resolution]:[];}catch{return [];}}));
     if(!resolutions.length)throw new HttpError(409,'No enabled worker model satisfies current execution policy');
     const approved=CAPABILITY_IDS.filter(key=>resolutions.length>0&&resolutions.every(r=>r.capabilities[key].available));
-    const selector=typesafe.status();
-    const revision=createHash('sha256').update(JSON.stringify({agent,requirements,providers:runs.accountProviders(agent.accountId),grant:capabilities.browserGrant(agent.id),quarantines:scheduler.listQuarantines(),settings:store.settings(),approved,selector:{configured:selector.configured,enabled:selector.enabled,model:selector.model,validatedAt:selector.validatedAt}})).digest('hex');
+    const revision=createHash('sha256').update(JSON.stringify({agent,requirements,providers:runs.accountProviders(agent.accountId),grant:capabilities.browserGrant(agent.id),quarantines:scheduler.listQuarantines(),settings:store.settings(),approved,selector:dispatcherSelector()})).digest('hex');
     return {agentId:agent.id,name:agent.name,role:agent.role,revision,capabilities:approved};
   }
   const dispatcher=new Dispatcher(store,tasks,{
     assertAvailable:dispatcherAvailable,
     redact:text=>typesafe.redact(managedSecrets.redact(text)),
-    enabled:()=>{const status=typesafe.status();return status.configured&&status.enabled&&status.available;},
-    selectorModel:()=>typesafe.status().model,
+    enabled:()=>!!dispatcherSelector(),
+    selectorSource:()=>dispatcherSelector()?.source ?? 'kev',
+    selectorModel:()=>dispatcherSelector()?.model,
     admitAttachments:(candidate,prompt,requirements)=>{const agent=store.get<Agent>('agent',candidate.agentId);if(!agent||dispatcherCandidate(agent,prompt,requirements).revision!==candidate.revision)throw new HttpError(409,'Recipient attachment capabilities changed');runs.validateTask(agent,{agentId:agent.id,title:'Dispatched request',prompt,...requirements});},
-    decide:(scope,value)=>typesafe.decide(scope,value),
+    decide:(scope,value,source)=>source === 'kev' ? kev.decide(scope.signal,value) : typesafe.decide(scope,value),
     candidates:async(prompt,signal,requirements={})=>{dispatcherAvailable();await runs.refresh();if(signal.aborted)throw new HttpError(409,'Submission stopped');return store.list<Agent>('agent').flatMap(agent=>{try{return [dispatcherCandidate(agent,prompt,requirements)];}catch{return [];}});},
     revalidate:(candidate,prompt,requirements={})=>{const agent=store.get<Agent>('agent',candidate.agentId);if(!agent)return false;try{return dispatcherCandidate(agent,prompt,requirements).revision===candidate.revision;}catch{return false;}},
   });
@@ -356,7 +372,7 @@ export function createApp(options: AppOptions = {}) {
   },options.networkOptions);
   server.requestTimeout = 30000; server.headersTimeout = 10000;
   let onlineTimer:ReturnType<typeof setInterval>|undefined;
-  async function close(){closing=true;dispatcher.close();updates.close();await networkAccess?.close();await terminals.close();if(onlineTimer)clearInterval(onlineTimer);await listenPromise?.catch(()=>{});secureCapture.close();await typesafe.close();if(onlineTimer)clearInterval(onlineTimer);await startupPromise?.catch(()=>{});await tasks.close();await checkJobs.close();await changes.close();await mcp.close();await browser.close();await telegram.stop();await groups.close();await runs.close();await accounts.close();await runs.attachments.close();await new Promise<void>((resolve,reject)=>{if(!server.listening)return resolve();server.close(error=>error?reject(error):resolve());server.closeIdleConnections();});credentials.close();managedSecrets.clear();await vault.close();store.close();}
+  async function close(){closing=true;dispatcher.close();updates.close();await networkAccess?.close();await terminals.close();if(onlineTimer)clearInterval(onlineTimer);await listenPromise?.catch(()=>{});secureCapture.close();await typesafe.close();if(onlineTimer)clearInterval(onlineTimer);await startupPromise?.catch(()=>{});await tasks.close();await checkJobs.close();await changes.close();await mcp.close();await browser.close();await telegram.stop();await groups.close();await runs.close();kev.close();await kevRuntime.close();await accounts.close();await runs.attachments.close();await new Promise<void>((resolve,reject)=>{if(!server.listening)return resolve();server.close(error=>error?reject(error):resolve());server.closeIdleConnections();});credentials.close();managedSecrets.clear();await vault.close();store.close();}
 async function listenInternal(port = security.port) { if(closing)return security.port;await typesafe.initialize();if(closing)return security.port; await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', () => { server.removeListener('error', reject); const address = server.address(); if (address && typeof address === 'object') security.port = address.port; resolve(); }); });const startWork=():Promise<boolean>=>{if(startupPromise)return startupPromise;if(closing||updates.held())return Promise.resolve(false);startupPromise=(async()=>{if(closing||updates.held())return false;store.recoverInterrupted();if(closing||updates.held())return false;delegations.recoverInterrupted();await providerRecovery.recoverAll();await checkJobs.reconcileUnsafeChecks();if(closing||updates.held())return false;try{await credentials.initialize();}catch(error){if(closing&&error===startupShutdownCancellation)return false;throw error;}if(closing||updates.held())return false;providerRecoveryReady=true;await networkAccess?.restore();tasks.recoverInterrupted();telegram.startAll();tasks.start();return true;})().finally(()=>{startupPromise=undefined;});return startupPromise;};if(!await startWork()&&!closing)onlineTimer=setInterval(()=>{void startWork().then(started=>{if(started){clearInterval(onlineTimer);onlineTimer=undefined;}}).catch(()=>{});},500);return security.port; }
   return { async intentionalStop(){await requestIntentionalStop(dataDir,security.port,instanceId);},server, store, runs, accounts, typesafe, credentials, secureCapture, assignmentHost, assignments:assignmentHost.assignments, remoteJobs, network:networkAccess, groups, appActions, appControls, delegations, herdr, scheduler, telegram, security, tasks, dispatcher, knowledge, capabilities, browser, terminals, artifacts, routing, toolkit, mcp, changes,checkJobs,updates,listen(port=security.port){return listenPromise??=listenInternal(port);},close };
 }

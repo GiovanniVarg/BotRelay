@@ -13,7 +13,6 @@ const hash=(value:string)=>createHash('sha256').update(value).digest('hex');
 function fixture(){
  const records=new Map<string,any>(),key=(kind:string,id:string)=>kind+'\0'+id;
  const store={get:(kind:string,id:string)=>records.get(key(kind,id)),put:(kind:string,value:any)=>{records.set(key(kind,value.id),value);return value;},list:(kind:string)=>[...records].filter(([id])=>id.startsWith(kind+'\0')).map(([,value])=>value)};
- store.put('run',{id:'run',agentId:'bot',mode:'agent',status:'running'});
  const source='// source, never an instruction\r\n'+('export const value = "界\\n";\r\n').repeat(6000);
  const files=new Map(Array.from({length:180},(_,i)=>['server/file-'+String(i).padStart(3,'0')+'.ts',source]));
  let writes=0,driftOnRead=false,driftOnDiff=false,wrongRead=false;
@@ -22,8 +21,13 @@ function fixture(){
  const sourceDiff=(rows:typeof extraDiffs)=>rows.map(row=>{const meta=(content:string|null)=>content===null?null:{path:row.path,hash:hash(content),size:Buffer.byteLength(content)};return{...row,beforeFile:meta(row.before),afterFile:meta(row.after)};});
  const changes={get:async()=>({id:'draft',revision:revision(),status:'draft'}),files:async()=>catalog(),read:async(_id:string,path:string)=>{let content=files.get(path);if(content===undefined)throw Error('File not found');if(driftOnRead)files.set(path,content+' changed');if(wrongRead)content+=' transient';return{path,content,hash:hash(content)};},diff:async()=>{if(driftOnDiff)files.set('server/file-000.ts',source+' changed');return sourceDiff([...[...files].filter(([path])=>!extraDiffs.some(row=>row.path===path)).map(([path,after])=>({path,before:after.replace('source,','original,'),after})),...extraDiffs]);},write:async(_id:string,input:{path:string;content:string;expectedHash:string|null})=>{const old=files.get(input.path);if(input.expectedHash!==(old===undefined?null:hash(old)))throw Error('This file changed');files.set(input.path,input.content);writes++;return{path:input.path,content:input.content,hash:hash(input.content)};}};
  const harness={assertAvailable:()=>{},initialize:async()=>{},changes},actions={definitions:()=>[],bind:()=>({call:async()=>{throw Error('No app mutation');}})},controller=new AbortController();
- const toolkit=new AgentToolkit(store as never,actions as never,{}as never,null as never,null as never,null as never,undefined,harness as never),bound=toolkit.bind({runId:'run',agentId:'bot',conversationId:'chat',signal:controller.signal,isActive:()=>true,interact:async()=>{throw Error('No interaction');}}),session=createAppToolSession(bound,controller.signal);
- return{source,files,extraDiffs,bound,session,records,get revision(){return revision();},get writes(){return writes;},set driftOnRead(value:boolean){driftOnRead=value;},set driftOnDiff(value:boolean){driftOnDiff=value;},set wrongRead(value:boolean){wrongRead=value;},close(){session.close();}};
+ const toolkit=new AgentToolkit(store as never,actions as never,{}as never,null as never,null as never,null as never,undefined,harness as never);
+ const bind=(runId='run',agentId='bot')=>{
+  store.put('run',{id:runId,agentId,mode:'agent',status:'running'});
+  return toolkit.bind({runId,agentId,conversationId:'chat',signal:controller.signal,isActive:()=>true,interact:async()=>{throw Error('No interaction');}});
+ };
+ const bound=bind(),session=createAppToolSession(bound,controller.signal);
+ return{source,files,extraDiffs,bind,bound,session,records,get revision(){return revision();},get writes(){return writes;},set driftOnRead(value:boolean){driftOnRead=value;},set driftOnDiff(value:boolean){driftOnDiff=value;},set wrongRead(value:boolean){wrongRead=value;},close(){session.close();}};
 }
 
 test('model source catalog and default diff are bounded metadata, never repeated full files',async()=>{
@@ -43,12 +47,50 @@ test('source pages reconstruct exact code with full-file hashes and compact CAS 
  const f=fixture();try{
   const path='server/file-000.ts',first=await f.session.call('read-first','relay_read_change',{changeId:'draft',path})as any;
   assert.ok(first.content===f.source.slice(0,12000));assert.equal(first.total,f.source.length);assert.equal(first.nextOffset,12000);assert.equal(first.hash,hash(f.source));assert.equal(first.complete,false);assert.equal(first.offsetUnit,'utf16');assert.equal(first.startLine,1);
-  let result=first.content,offset=first.nextOffset;
-  while(offset!==null){const page=await f.session.call('read-'+offset,'relay_read_change',{changeId:'draft',path,offset,revision:first.revision,hash:first.hash})as any;assert.equal(page.hash,first.hash);assert.ok(page.content.length<=12000);result+=page.content;offset=page.nextOffset;}
+  assert.deepEqual(first.nextCall,{name:'relay_read_change',args:{changeId:'draft',path,offset:12000,length:12000,revision:first.revision,hash:first.hash}});
+  let result=first.content,nextCall=first.nextCall;
+  while(nextCall!==null){const page=await f.session.call('read-'+nextCall.args.offset,nextCall.name,nextCall.args)as any;assert.equal(page.hash,first.hash);assert.ok(page.content.length<=12000);result+=page.content;nextCall=page.nextCall;}
   assert.equal(result,f.source);
   const edited=result.replace('source,','edited,'),saved=await f.session.call('write','relay_write_change',{changeId:'draft',path,content:edited,expectedHash:first.hash})as any;
   assert.equal(saved.hash,hash(edited));assert.equal(saved.size,Buffer.byteLength(edited));assert.equal(saved.revision,f.revision);assert.equal(Object.hasOwn(saved,'content'),false);assert.ok(JSON.stringify(saved).length<500);assert.equal(f.writes,1);assert.equal(f.files.get(path),edited);
   assert.deepEqual(await f.session.call('write','relay_write_change',{changeId:'draft',path,content:edited,expectedHash:first.hash}),saved);assert.equal(f.writes,1);
+ }finally{f.close();}
+});
+
+test('missing source page pins are recovered from the exact preceding tool receipt in this run',async()=>{
+ const f=fixture(),path='server/paged.ts',content=f.source;
+ try{
+  f.files.clear();f.files.set(path,content);f.files.set('server/other.ts','Old');
+  const nextArgs={changeId:'draft',path,offset:12000};
+  const requiresRevision={status:400,message:/pagination argument.*revision.*nextCall/i};
+  await assert.rejects(f.bound.call('unanchored','relay_read_change',nextArgs),requiresRevision);
+  const first=await f.session.call('first','relay_read_change',{changeId:'draft',path})as any;
+  const next=await f.session.call('recovered','relay_read_change',nextArgs)as any;
+  assert.equal(next.revision,first.revision);assert.equal(next.hash,first.hash);
+  assert.equal(next.content,content.slice(12000,24000));
+  await assert.rejects(f.bound.call('recovered','relay_read_change',{...nextArgs,revision:first.revision}),{status:409,message:/reused/i});
+  await assert.rejects(f.bound.call('wrong-offset','relay_read_change',{...nextArgs,offset:12001}),requiresRevision);
+  await assert.rejects(f.bound.call('wrong-path','relay_read_change',{...nextArgs,path:'server/other.ts'}),requiresRevision);
+  await assert.rejects(f.bind('same-agent-other-run').call('foreign-run','relay_read_change',nextArgs),requiresRevision);
+  await assert.rejects(f.bind('other-agent-run','other-agent').call('foreign-agent','relay_read_change',nextArgs),requiresRevision);
+  await assert.rejects(f.bound.call('wrong-revision','relay_read_change',{...nextArgs,revision:'b'.repeat(64)}),{status:409,message:/revision changed/i});
+  await assert.rejects(f.bound.call('wrong-hash','relay_read_change',{...nextArgs,hash:'b'.repeat(64)}),{status:409,message:/hash changed/i});
+  f.files.set('server/other.ts','Changed');
+  await assert.rejects(f.bound.call('recovered-stale','relay_read_change',nextArgs),{status:409,message:/revision changed/i});
+  assert.equal(f.writes,0);
+ }finally{f.close();}
+});
+
+test('omitted diff pins are recovered only from the requested side',async()=>{
+ const f=fixture(),path='server/paged.ts',content=f.source;
+ try{
+  f.files.clear();f.files.set(path,content);
+  const args={changeId:'draft',path,side:'before',length:43};
+  const before=await f.session.call('diff-start','relay_change_diff',args)as any;
+  const next=await f.session.call('diff-next','relay_change_diff',{...args,offset:43})as any;
+  assert.equal(next.side,'before');assert.equal(next.hash,before.hash);
+  assert.equal(next.content,content.replace('source,','original,').slice(43,86));
+  await assert.rejects(f.bound.call('different-side','relay_change_diff',{...args,side:'after',offset:43}),{status:400,message:/pagination argument/i});
  }finally{f.close();}
 });
 
@@ -84,6 +126,11 @@ test('diff before/after pages are explicit and reject stale pins and out-of-rang
   assert.equal(before.content,f.source.replace('source,','original,').slice(0,43));assert.equal(before.side,'before');assert.equal(before.nextOffset,43);assert.equal(before.hash,hash(f.source.replace('source,','original,')));
   const after=await f.session.call('after','relay_change_diff',{changeId:'draft',path,side:'after',offset:31,length:43,revision:f.revision})as any;
   assert.equal(after.content,f.source.slice(31,74));assert.equal(after.hash,hash(f.source));
+  assert.deepEqual(before.nextCall,{name:'relay_change_diff',args:{changeId:'draft',path,side:'before',offset:43,length:43,revision:before.revision,hash:before.hash}});
+  const second=await f.session.call('before-next',before.nextCall.name,before.nextCall.args)as any;
+  assert.equal(second.content,f.source.replace('source,','original,').slice(43,86));
+  f.files.set('server/file-001.ts',f.source+' changed');
+  await assert.rejects(f.bound.call('before-stale',before.nextCall.name,before.nextCall.args),{status:409,message:/revision changed/i});
   for(const [name,args]of [['relay_read_change',{path,revision:'b'.repeat(64)}],['relay_read_change',{path,hash:'b'.repeat(64)}],['relay_read_change',{path,length:12001}],['relay_read_change',{path,offset:-1}],['relay_change_diff',{side:'before'}],['relay_change_diff',{path,side:'other'}],['relay_change_files',{limit:101}],['relay_change_diff',{limit:51}]]as const)await assert.rejects(f.bound.call('bad-'+JSON.stringify(args),name,{changeId:'draft',...args}),/changed|revision|hash|length|offset|path|side|limit/i);
   f.driftOnRead=true;await assert.rejects(f.bound.call('read-drift','relay_read_change',{changeId:'draft',path}),/changed|revision/i);assert.equal(f.writes,0);
  }finally{f.close();}

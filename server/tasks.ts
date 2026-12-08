@@ -10,7 +10,7 @@ import {taskEvidence} from './task-evidence.js';
 import { Store, id } from './store.js';
 import { HttpError, stringValue, only, redactSecrets } from './security.js';
 import {compactTaskBrief,taskRevision} from './task-tool-results.js';
-import type {OutcomeReportLease,OutcomeReporting} from './outcome-reconciliation.js';
+import type {OutcomeReceiptFailure,OutcomeReportLease,OutcomeReporting} from './outcome-reconciliation.js';
 
 type Receipt = { id: string; hash: string; taskId: string };
 /** Optional host-owned restriction; ordinary cancellation keeps its existing behavior. */
@@ -203,12 +203,21 @@ export class Tasks {
   async outcomeContext(runId:string,acceptedAnswer:string):ReturnType<OutcomeReporting['context']>{
     const initial=this.forRun(runId);if(!initial)return;const task=this.activeOutcome(initial.id,runId);
     if(this.deliveredGreeting(task,{...this.hooks.snapshot(runId)!,status:'complete',text:acceptedAnswer},true))return;
-    const receipts=['workspace-tool','app-action'].flatMap(kind=>this.store.list<{id:string;agentId:string;runId:string;name:string;status:string;result?:unknown}>(kind).filter(r=>r.agentId===task.agentId&&task.runIds.includes(r.runId)).map(r=>({...r,kind})));
+    const receipts=['workspace-tool','app-action'].flatMap(kind=>this.store.list<{id:string;agentId:string;runId:string;name:string;status:string;result?:unknown;failure?:Partial<OutcomeReceiptFailure>;error?:unknown}>(kind).filter(r=>r.agentId===task.agentId&&task.runIds.includes(r.runId)).map(r=>({...r,kind})));
     if(this.validOutcome(task)||task.external||task.pendingCheck||this.children(task).length||receipts.some(r=>r.status==='pending'&&!['relay_task_status','relay_report_task_outcome','relay_checkpoint'].includes(r.name)))return;
     let evidence:TaskEvidence[];try{evidence=await this.assessEvidence(task);}catch{return;}
     const live=this.activeOutcome(task.id,runId);if(live.attempt!==task.attempt)throw new HttpError(409,'Task reporting attempt expired');if(this.validOutcome(live)||live.external||live.pendingCheck||this.children(live).length||unresolvedChecks(evidence))return;
     const excerpt=(text:string,limit:number)=>({text:text.slice(-limit),characters:text.length,sha256:createHash('sha256').update(text).digest('hex'),truncated:text.length>limit});
-    return{taskId:live.id,attempt:live.attempt,originalRequest:live.prompt,checkpoint:excerpt(live.checkpoint,6000),receiptCount:receipts.length,receiptIndexSha256:createHash('sha256').update(JSON.stringify(receipts)).digest('hex'),receipts:receipts.slice(-40).map(r=>({kind:r.kind,id:r.id,runId:r.runId,name:r.name,status:r.status,...(r.result!==undefined?{result:excerpt(JSON.stringify(r.result),300)}:{})})),evidence};
+    const receiptReferences=receipts.slice(-40).map(receipt=>{
+      const {kind,id,runId,name,status,result,failure,error}=receipt;
+      const reference={kind,id,runId,name,status,...(result!==undefined?{result:excerpt(JSON.stringify(result),300)}:{})};
+      if(status!=='failed'||failure?.kind!=='known_no_effect'||(failure.boundary!=='read_only'&&failure.boundary!=='source_prewrite')||typeof failure.status!=='number'||!Number.isInteger(failure.status)||failure.status<400||failure.status>599)return reference;
+      const message=failure.message??error;
+      if(typeof message!=='string')return reference;
+      const boundedMessage=redactSecrets(this.redact(message)).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,' ').slice(0,500);
+      return{...reference,failure:{kind:failure.kind,boundary:failure.boundary,status:failure.status,message:boundedMessage}};
+    });
+    return{taskId:live.id,attempt:live.attempt,originalRequest:live.prompt,checkpoint:excerpt(live.checkpoint,6000),receiptCount:receipts.length,receiptIndexSha256:createHash('sha256').update(JSON.stringify(receipts)).digest('hex'),receipts:receiptReferences,evidence};
   }
   beginOutcomeReporting(runId:string):OutcomeReportLease {const initial=this.forRun(runId);if(!initial)throw new HttpError(409,'Task reporting owner disappeared');const task=this.activeOutcome(initial.id,runId),b=task.reportingBudgets?.[runId]??{attempt:task.attempt,calls:0,remainingMilliseconds:20000};if(b.attempt!==task.attempt||b.lease||b.calls>=2||b.remainingMilliseconds<=0)throw new HttpError(409,'Task outcome reporting reserve exhausted');const lease={id:id(),taskId:task.id,runId,attempt:task.attempt,remainingMilliseconds:b.remainingMilliseconds};this.save({...task,reportingBudgets:{...task.reportingBudgets,[runId]:{...b,remainingMilliseconds:0,lease:{id:lease.id,runId,attempt:task.attempt,allocatedMilliseconds:lease.remainingMilliseconds}}}});return Object.freeze(lease);}
   assertOutcomeReporting(runId:string,lease:OutcomeReportLease):void {const task=this.activeOutcome(lease.taskId,runId),saved=task.reportingBudgets?.[runId]?.lease;if(task.attempt!==lease.attempt||task.reportingBudgets?.[runId]?.attempt!==lease.attempt||lease.runId!==runId||!saved||saved.id!==lease.id||saved.runId!==runId||saved.attempt!==lease.attempt||saved.allocatedMilliseconds!==lease.remainingMilliseconds)throw new HttpError(409,'Task outcome reporting lease expired');}

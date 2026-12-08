@@ -17,7 +17,7 @@ export interface DispatcherReceipt {
   status: Task['status'];
   runId: string | null;
   conversationId: string | null;
-  selectionSource: 'jev' | 'local' | 'explicit';
+  selectionSource: 'kev' | 'jev' | 'local' | 'explicit';
   /** Recovery or run-specific exclusion attention anywhere in the validated current task tree. */
   recoveryRequired: boolean;
   /** Current live runs in this accepted task tree; an empty array suppresses stale root-run fallback. */

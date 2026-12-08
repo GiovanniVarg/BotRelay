@@ -5,8 +5,9 @@ const marked=new WeakSet<ProviderRequest>();
 export function markOutcomeReconciliation(request:ProviderRequest):ProviderRequest {marked.add(request);return request;}
 export function isOutcomeReconciliation(request:ProviderRequest):boolean {return marked.has(request);}
 export interface OutcomeReportLease {id:string;taskId:string;runId:string;attempt:number;remainingMilliseconds:number;}
+export type OutcomeReceiptFailure={kind:'known_no_effect';boundary:'read_only'|'source_prewrite';message:string;status:number};
 export interface OutcomeReporting {
- context(runId:string,acceptedAnswer:string):Promise<{taskId:string;attempt:number;originalRequest:string;checkpoint:{text:string;characters:number;sha256:string;truncated:boolean};receiptCount:number;receiptIndexSha256:string;receipts:{kind:string;id:string;name:string;status:string;result?:unknown}[];evidence:TaskEvidence[]}|undefined>;
+ context(runId:string,acceptedAnswer:string):Promise<{taskId:string;attempt:number;originalRequest:string;checkpoint:{text:string;characters:number;sha256:string;truncated:boolean};receiptCount:number;receiptIndexSha256:string;receipts:{kind:string;id:string;runId:string;name:string;status:string;result?:unknown;failure?:OutcomeReceiptFailure}[];evidence:TaskEvidence[]}|undefined>;
  begin(runId:string):OutcomeReportLease;
  reserve(runId:string,lease:OutcomeReportLease):void;
  assert(runId:string,lease:OutcomeReportLease):void;

@@ -4,7 +4,7 @@ import {selectedAccount} from '../shared/accounts.js';
 import type { Agent, GroupEvent, GroupMessage, GroupRoom, GroupRun, ProviderEvent, ProviderId, ProviderRequest, ProviderState, RouteDecision, Settings } from '../shared/types.js';
 import { Store, id, now, type GroupContextEntry } from './store.js';
 import { Runs } from './runs.js';
-import { enabledModels, escalation, permitted, validateManual } from './router.js';
+import { enabledModels, escalation, permitted, usesTypedRouting, validateManual } from './router.js';
 import { HttpError, stringValue } from './security.js';
 import type { Delegations } from './delegation/index.js';
 import { unknownInferenceOutcome } from './scheduler.js';
@@ -253,7 +253,7 @@ export class Groups {
       let route: RouteDecision;
       let cleanRoutingSupersession: NewGroupGuidance | undefined;
       try {
-        route = await this.runs.chooseRoute({ accountId:agent.accountId,capability,mode: agent.routeMode, model: agent.routeMode === 'auto' ? '' : agent.model, content: settings.routingClassifier === 'typesafe' ? recentUser : classifierTask, states: active.providers, settings: routeSettings, signal: controller.signal, remainingSeconds: remaining, call: async (provider, model, prompt, input,accountId) => {
+        route = await this.runs.chooseRoute({ accountId:agent.accountId,capability,mode: agent.routeMode, model: agent.routeMode === 'auto' ? '' : agent.model, content: usesTypedRouting(settings.routingClassifier) ? recentUser : classifierTask, states: active.providers, settings: routeSettings, signal: controller.signal, remainingSeconds: remaining, call: async (provider, model, prompt, input,accountId) => {
           try {return (await call(provider, model, prompt, [{role: 'user', content: input}], true,accountId)).text;}
           catch (error) {
             // Only the exact host guard error, returned after clean adapter drain,

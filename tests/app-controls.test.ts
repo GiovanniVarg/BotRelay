@@ -115,4 +115,24 @@ test('interrupted completion receipts never replay an already performed app muta
  }finally{await f.close();}});
 
 
-test('routing classifier settings have a compatible default and accept only explicit supported selectors through chat',async()=>{const f=await fixture();try{assert.equal(f.store.settings().routingClassifier,'openai');for(const value of['typesafe','rules','openai']){await f.tools.call('setting-'+value,'relay_app_control',{action:'settings.update',input:{routingClassifier:value}});assert.equal(f.store.settings().routingClassifier,value);}for(const value of['unknown',null,1,{},['typesafe']])await assert.rejects(f.tools.call('invalid-'+JSON.stringify(value),'relay_app_control',{action:'settings.update',input:{routingClassifier:value}}),/routingClassifier/);assert.equal(f.store.settings().routingClassifier,'openai');await f.tools.call('persist-typesafe','relay_app_control',{action:'settings.update',input:{routingClassifier:'typesafe'}});const reopened=new Store(f.store.dataDir);try{assert.equal(reopened.settings().routingClassifier,'typesafe');}finally{reopened.close();}}finally{await f.close();}});
+test('routing settings default to local rules and preserve saved choices', async () => {
+ const f=await fixture();
+ try {
+  assert.equal(f.store.settings().routingClassifier,'rules');
+  for(const value of ['kev','typesafe','rules','openai']) {
+   await f.tools.call('setting-'+value,'relay_app_control',{action:'settings.update',input:{routingClassifier:value}});
+   assert.equal(f.store.settings().routingClassifier,value);
+  }
+  for(const value of ['unknown',null,1,{},['typesafe']]) {
+   await assert.rejects(f.tools.call('invalid-'+JSON.stringify(value),'relay_app_control',{action:'settings.update',input:{routingClassifier:value}}),/routingClassifier/);
+  }
+  await assert.rejects(f.tools.call('invalid-kev-endpoint','relay_app_control',{action:'settings.update',input:{kevEndpoint:'https://example.com'}}),/loopback/);
+  await f.tools.call('persist-typesafe','relay_app_control',{action:'settings.update',input:{routingClassifier:'typesafe',kevEndpoint:'http://[::1]:8008/',kevModel:'local-0.8b'}});
+  const reopened=new Store(f.store.dataDir);
+  try {
+   assert.equal(reopened.settings().routingClassifier,'typesafe');
+   assert.equal(reopened.settings().kevEndpoint,'http://[::1]:8008');
+   assert.equal(reopened.settings().kevModel,'local-0.8b');
+  } finally { reopened.close(); }
+ } finally { await f.close(); }
+});

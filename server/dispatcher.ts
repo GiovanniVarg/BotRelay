@@ -15,6 +15,7 @@ export interface DispatcherCandidate {
   /** Host identity/policy fingerprint. Never sent to the selector or client. */
   revision: string; capabilities: CapabilityId[];
 }
+type SelectorSource = Extract<DispatcherReceipt['selectionSource'], 'kev' | 'jev'>;
 export interface DispatcherHooks {
   candidates(prompt: string, signal: AbortSignal, requirements?: CapabilityRequirementFields): Promise<DispatcherCandidate[]>;
   /** Synchronous final check, in the task/submission acceptance transaction. */
@@ -22,8 +23,9 @@ export interface DispatcherHooks {
   /** Host checks actual per-model image support, both before and during acceptance. */
   admitAttachments?(candidate: DispatcherCandidate, prompt: string, requirements: CapabilityRequirementFields): void;
   enabled(): boolean;
-  selectorModel?(): string;
-  decide?(scope: { signal: AbortSignal; isActive(): boolean }, value: TypeSafeDecisionRequest): Promise<TypeSafeDecisionResult>;
+  selectorSource?(): SelectorSource;
+  selectorModel?(): string | undefined;
+  decide?(scope: { signal: AbortSignal; isActive(): boolean }, value: TypeSafeDecisionRequest, source: SelectorSource): Promise<TypeSafeDecisionResult>;
   redact?(text: string): string;
   assertAvailable?(): void;
 }
@@ -32,7 +34,7 @@ interface Submission {
   taskId?: string; agentId?: string; selectionSource?: DispatcherReceipt['selectionSource'];
 }
 interface SelectionObservation {
-  id: string; submissionId: string; source: 'jev'; configuredModel: string | null;
+  id: string; submissionId: string; source: SelectorSource; configuredModel: string | null;
   inputCharacters: number; inputBytes: number;
   state: 'pending' | 'returned' | 'failed' | 'cancelled';
   reportedUsage: { inputTokens: number; outputTokens: number } | null;
@@ -147,30 +149,37 @@ export class Dispatcher {
       const request = { state: { request: input.prompt, candidates: [...labels].map(([name, item]) => ({ name, role: item.role, capabilities: item.capabilities })), ...(manifests.length ? { attachments: { count: manifests.length, items: manifests.map(({ kind, mimeType, size }) => ({ kind, mimeType, size })) } } : {}) }, questions };
       const serialized = JSON.stringify(request), inputBytes = Buffer.byteLength(serialized);
       if (inputBytes > 65536) return needs('The complete roster exceeds the selector input limit. Choose a recipient explicitly.');
-      const model = this.hooks.selectorModel?.();
-      const observation: SelectionObservation = { id: input.submissionId, submissionId: input.submissionId, source: 'jev', configuredModel: model === undefined ? null : this.redact(stringValue(model, 'Selector model', 512, 1)), inputCharacters: serialized.length, inputBytes, state: 'pending', reportedUsage: null };
+      const model = this.hooks.selectorModel?.(), source = this.hooks.selectorSource?.() ?? 'jev';
+      const observation: SelectionObservation = { id: input.submissionId, submissionId: input.submissionId, source, configuredModel: model === undefined ? null : this.redact(stringValue(model, 'Selector model', 512, 1)), inputCharacters: serialized.length, inputBytes, state: 'pending', reportedUsage: null };
       this.store.put('dispatcher-selection', observation);
-      let result: TypeSafeDecisionResult;
+      let result: TypeSafeDecisionResult | undefined;
       try {
-        result = await this.hooks.decide({ signal, isActive: () => !this.closed && !signal.aborted }, request);
+        result = await this.hooks.decide({ signal, isActive: () => !this.closed && !signal.aborted }, request, source);
         const usage = result.usage, validUsage = usage && [usage.inputTokens, usage.outputTokens].every(value => Number.isSafeInteger(value) && value >= 0 && value <= 1000000000);
         if (!this.closed) this.store.put<SelectionObservation>('dispatcher-selection', { ...observation, state: 'returned', reportedUsage: validUsage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } : null });
       } catch (error) {
         if (!this.closed) this.store.put<SelectionObservation>('dispatcher-selection', { ...observation, state: signal.aborted ? 'cancelled' : 'failed' });
-        throw error;
+        if (source !== 'kev') throw error;
+        this.active(signal);
+        if (candidates.length !== 1) return needs('KEV is unavailable. Choose a bot explicitly.');
       }
       this.active(signal);
-      if (!this.hooks.enabled()) throw new HttpError(409, 'Selector configuration changed');
-      const fit = result.answers.fit;
-      if (!fit || fit.type !== 'noul' || !probability(fit.noul)) throw new HttpError(503, 'Invalid selector fit');
-      if (fit.noul < .7) return needs('The selector could not establish a suitable recipient. Choose a bot explicitly.');
-      if (candidates.length === 1) candidate = candidates[0];
-      else {
-        const choice = result.answers.recipient;
-        if (!choice || choice.type !== 'choice' || !probability(choice.confidence) || !labels.has(choice.choice) || Object.keys(choice.probabilities).length !== labels.size || [...labels.keys()].some(key => !probability(choice.probabilities[key])) || Math.abs(Object.values(choice.probabilities).reduce((sum, value) => sum + value, 0) - 1) > .001) throw new HttpError(503, 'Invalid selector choice');
-        candidate = labels.get(choice.choice);
+      if (!result) {
+        candidate = candidates[0];
+        selectionSource = 'local';
+      } else {
+        if (!this.hooks.enabled() || (this.hooks.selectorSource?.() ?? 'jev') !== source) throw new HttpError(409, 'Selector configuration changed');
+        const fit = result.answers.fit;
+        if (!fit || fit.type !== 'noul' || !probability(fit.noul)) throw new HttpError(503, 'Invalid selector fit');
+        if (fit.noul < .7) return needs('The selector could not establish a suitable recipient. Choose a bot explicitly.');
+        if (candidates.length === 1) candidate = candidates[0];
+        else {
+          const choice = result.answers.recipient;
+          if (!choice || choice.type !== 'choice' || !probability(choice.confidence) || !labels.has(choice.choice) || Object.keys(choice.probabilities).length !== labels.size || [...labels.keys()].some(key => !probability(choice.probabilities[key])) || Math.abs(Object.values(choice.probabilities).reduce((sum, value) => sum + value, 0) - 1) > .001) throw new HttpError(503, 'Invalid selector choice');
+          candidate = labels.get(choice.choice);
+        }
+        selectionSource = source;
       }
-      selectionSource = 'jev';
     }
     if (!candidate) throw new HttpError(503, 'Recipient unavailable');
     this.active(signal);

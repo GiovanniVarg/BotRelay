@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,realpath,rm} from 'node:fs/promises';
 import {performance} from 'node:perf_hooks';
 import {contextWireCharacters} from '../server/context-wire.js';
+import {classifyTask} from '../server/routing-insights.js';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createApp} from '../server/index.js';
@@ -20,6 +21,95 @@ test('missing report is reconciled silently on the same route with one visible a
 test('valid primary outcome uses no reconciliation inference',async()=>{let f:Awaited<ReturnType<typeof fixture>>;f=await fixture(async request=>{await request.appTools!.call('report','relay_report_task_outcome',done);return{text:'Already finished'};});try{f.start();await f.settle();assert.equal(f.requests.length,1);assert.equal(f.app.tasks.list()[0].status,'done');}finally{await f.close();}});
 test('real remaining work continues automatically while reporting stays silent',async()=>{let work=0,reports=0;const f=await fixture(async()=>({text:++work===1?'First required step finished.':'All required work finished.'}),async()=>({text:JSON.stringify(++reports===1?{state:'continuing',summary:'First part done',remaining:['Perform the required second step'],evidence:[]}:done)}));try{f.start('Complete both required steps');await f.settle();await f.settle();assert.equal(work,2);assert.equal(reports,2);assert.equal(f.app.tasks.list()[0].status,'done');assert.equal(f.app.tasks.list()[0].continuations,1);const messages=f.app.store.messages(f.conversation.id);assert.equal(messages.filter(m=>m.role==='assistant').length,2);assert.equal(messages.filter(m=>m.origin==='human').length,1);assert.equal(messages.filter(m=>m.origin==='task-continuation').length,1);assert.ok(f.requests[1].instructions.includes('required'));}finally{await f.close();}});
 test('three genuine successful work turns can each settle without spending work calls on reports',async()=>{let work=0,reports=0;const f=await fixture(async()=>({text:++work===3?'All three required steps are finished.':'Finished required step '+work+'.'}),async()=>({text:JSON.stringify(++reports<3?{state:'continuing',summary:'Required work remains',remaining:['Perform required step '+(reports+1)],evidence:[]}:done)}));try{f.start('Complete all three required steps');for(let n=0;n<5;n++)await f.settle();const task=f.app.tasks.list()[0];assert.equal(work,3);assert.equal(reports,3);assert.equal(task.status,'done');assert.equal(task.runIds.length,3);assert.equal(task.budget?.calls,3);assert.equal(task.continuations,2);assert.equal(Object.keys(task.reportingBudgets??{}).length,3);assert.ok(Object.values(task.reportingBudgets??{}).every(b=>b.calls===1&&b.remainingMilliseconds<=20000));const messages=f.app.store.messages(f.conversation.id);assert.equal(messages.filter(m=>m.role==='assistant').length,3);assert.equal(messages.filter(m=>m.origin==='human').length,1);assert.ok(messages.every(m=>!m.content.includes('PRIVATE JSON')));}finally{await f.close();}});
+test('reconciliation receives bounded failure provenance for a recoverable source read',async()=>{
+ let f:Awaited<ReturnType<typeof fixture>>,workerCalls=0,reports=0;
+ const pagination='Invalid source pagination argument: revision is required.';
+ const secret='bot12345:'+ 'A'.repeat(35);
+ f=await fixture(async request=>{
+  if(++workerCalls>1)return{text:'Finished the requested edit.'};
+  const receipt={id:'source-pagination',agentId:f.bot.id,runId:request.runId,name:'relay_read_change',status:'failed',failure:{kind:'known_no_effect',boundary:'read_only',status:400,message:pagination+' '+secret+'\n'+'x'.repeat(600),privateField:'excluded metadata'}};
+  f.app.store.put('workspace-tool',receipt);
+  f.app.store.put('workspace-tool',{...receipt,id:'foreign-receipt',agentId:'other-agent'});
+  f.app.store.put('workspace-tool',{...receipt,id:'unknown-write',name:'relay_write_change',failure:undefined});
+  return{text:'Permissions prevented me from continuing. Tell me if I should keep going.'};
+ },async request=>{
+  if(++reports>1)return{text:JSON.stringify(done)};
+  const {task:{receipts}}=JSON.parse(request.history.at(-1)!.content).privateOutcomeMetadata;
+  const actual=receipts.find((receipt:{id:string})=>receipt.id==='source-pagination');
+  assert.equal(actual.runId,f.requests[0].runId);
+  assert.deepEqual(Object.keys(actual.failure).sort(),['boundary','kind','message','status']);
+  assert.equal(actual.failure.kind,'known_no_effect');assert.equal(actual.failure.boundary,'read_only');assert.equal(actual.failure.status,400);
+  assert.ok(actual.failure.message.startsWith(pagination+' [redacted] '));
+  assert.ok(actual.failure.message.length<600);assert.doesNotMatch(JSON.stringify(receipts),/bot12345|foreign-receipt|excluded metadata/);
+  assert.equal(receipts.find((receipt:{id:string})=>receipt.id==='unknown-write').failure,undefined);
+  assert.match(request.instructions,/known_no_effect.*read_only.*400.*pagination/i);
+  return{text:JSON.stringify({state:'continuing',summary:'Source pagination is recoverable',remaining:['Read the next source page using its pinned arguments'],evidence:[]})};
+ });
+ try{f.start('Finish the source edit');await f.settle();await f.settle();assert.equal(workerCalls,2);assert.equal(reports,2);assert.equal(f.app.tasks.list()[0].status,'done');}finally{await f.close();}
+});
+
+test('native Claude Agent dispatch carries continuation and permission-boundary guidance',async()=>{
+ const workspace=await mkdtemp(join(tmpdir(),'relay-agent-autonomy-')),f=await fixture();
+ try{
+  f.app.store.saveBilling('claude',{mode:'included',confirmed:true,automaticRouting:true,allowanceNote:'Fixture'});
+  f.app.store.saveModelPreferences('claude',{defaultModel:'m',allowedModels:['m']});
+  const bot=f.app.store.put<Agent>('agent',{...f.bot,workspace,routeMode:'claude',model:'m'});
+  f.app.runs.start(bot,f.conversation.id,'Make the requested source edit','claude','m','agent');await f.settle();
+  const request=f.requests[0];assert.equal(request.mode,'agent');assert.equal(request.workspace,await realpath(workspace));
+  assert.match(request.instructions,/ordinary implementation defaults/i);
+  assert.match(request.instructions,/without asking whether to continue/i);
+  assert.match(request.instructions,/nextCall/);
+  assert.match(request.instructions,/actual denial or policy/i);
+  assert.match(request.instructions,/mandatory local instructions.*secure forms.*human-required approvals/i);
+ }finally{await f.close();await rm(workspace,{recursive:true,force:true});}
+});
+
+test('automatic Agent routing keeps the original human reference across host continuations',async()=>{
+ let f:Awaited<ReturnType<typeof fixture>>;
+ const followupPrompt='just make it bro',replyPrompt='Continue with this.';
+ const continued=new Set<string>();
+ f=await fixture(async()=>({text:'PRIVATE_WORKER_OUTPUT'}),async request=>{
+  const prompt=request.history[0].content;
+  if((prompt===followupPrompt||prompt===replyPrompt)&&!continued.has(prompt)){
+   continued.add(prompt);
+   f.app.store.put('message',{id:'intervening-'+continued.size,conversationId:f.conversation.id,role:'user',origin:'human',content:'Analyze the intervening unrelated dataset',runId:null,status:'complete',createdAt:new Date().toISOString()});
+   return{text:JSON.stringify({state:'continuing',summary:'A check remains',remaining:['Run the required source check'],evidence:[]})};
+  }
+  return{text:JSON.stringify(done)};
+ });
+ try{
+  f.app.store.saveSettings({...f.app.store.settings(),routingClassifier:'rules'});
+  const routeInputs:string[]=[],chooseRoute=f.app.runs.chooseRoute.bind(f.app.runs);
+  f.app.runs.chooseRoute=input=>{routeInputs.push(input.content);return chooseRoute(input);};
+  f.start('OLD_UNRELATED_REQUEST');await f.settle();
+  const coding=f.start('Implement the Relay permission card. password=do-not-classify-this-secret');await f.settle();
+  const bot=f.app.store.put<Agent>('agent',{...f.bot,routeMode:'auto',model:''});
+  for(const prompt of [followupPrompt,replyPrompt]){
+   const start=routeInputs.length;
+   const accepted=f.app.runs.start(bot,f.conversation.id,prompt,'auto','','agent',undefined,undefined,{},[],prompt===replyPrompt?coding.message.id:undefined);
+   await f.settle();await f.settle();
+   const references=routeInputs.slice(start);
+   assert.equal(references.length,2);
+   for(const reference of references){
+    assert.equal(classifyTask(reference),'coding',reference);
+    assert.ok(reference.includes(prompt));
+    assert.match(reference,/Implement the Relay permission card/);
+    assert.doesNotMatch(reference,/OLD_UNRELATED_REQUEST|PRIVATE_WORKER_OUTPUT|intervening unrelated|do-not-classify-this-secret/);
+   }
+   const task=f.app.tasks.list().find(item=>item.runIds.includes(accepted.run.id));
+   assert.equal(accepted.inputMessage.content,prompt);
+   assert.deepEqual(task?.inputMessageIds,[accepted.inputMessage.id]);
+   assert.equal(task?.prompt,prompt);
+   assert.equal(task?.status,'done');
+  }
+  f.app.runs.start(f.bot,f.conversation.id,'Go ahead and tell me a joke','auto','','agent');await f.settle();
+  assert.equal(routeInputs.at(-1),'Go ahead and tell me a joke');
+  const manual=f.app.runs.start(f.bot,f.conversation.id,'go ahead','openai','m','agent');await f.settle();
+  assert.equal(f.app.store.get<Run>('run',manual.run.id)?.route?.strategy,'manual');
+  assert.equal(f.app.store.get<Run>('run',manual.run.id)?.route?.model,'m');
+ }finally{await f.close();}
+});
+
 test('captured worker mission defines usual checks for private continuation decisions',async()=>{const mission='Usual checks means run the Alpha check and then the required Beta check. Both are required before completion.';let work=0,reports=0;const f=await fixture(async()=>({text:++work===1?'The Alpha check finished.':'The required Beta check finished.'}),async request=>{assert.ok(request.history[2].content.startsWith(mission));const metadata=JSON.parse(request.history.at(-1)!.content).privateOutcomeMetadata;assert.ok(metadata.capturedWorkerInstructions.characters>=mission.length);assert.equal(metadata.capturedWorkerInstructions.truncated,false);return{text:JSON.stringify(++reports===1?{state:'continuing',summary:'Alpha passed; mission also requires Beta',remaining:['Run the required Beta check'],evidence:[]}:done)};});try{f.bot.instructions=mission;f.app.store.put('agent',f.bot);f.start('Run the usual checks');await f.settle();assert.equal(f.app.tasks.list()[0].status,'working');await f.settle();assert.equal(work,2);assert.equal(reports,2);assert.equal(f.app.tasks.list()[0].status,'done');}finally{await f.close();}});
 test('reply-linked do-that retains the dispatched plan and expanded user scope for reporting',async()=>{const plan='Plan: perform the Alpha validation, then perform the required Beta validation.';let work=0,reports=0;const f=await fixture(async()=>({text:++work===1?'Alpha validation is finished.':'Beta validation is finished.'}),async request=>{assert.equal(request.history[0].content,'Do that');const references=request.history.filter(entry=>entry.content.includes('capturedConversationReference')).map(entry=>entry.content).join('\n');assert.ok(references.includes(plan));assert.ok(references.includes('Beta validation'));return{text:JSON.stringify(++reports===1?{state:'continuing',summary:'The linked plan still requires Beta',remaining:['Perform the required Beta validation from the linked plan'],evidence:[]}:done)};});try{f.app.store.put('message',{id:'linked-plan',conversationId:f.conversation.id,role:'assistant',content:plan,runId:null,status:'complete',createdAt:'2026-01-01T00:00:00.000Z'});f.app.runs.start(f.bot,f.conversation.id,'Do that','openai','m','agent',undefined,undefined,{},[],'linked-plan');await f.settle();assert.equal(f.app.tasks.list()[0].status,'working');await f.settle();assert.equal(work,2);assert.equal(reports,2);assert.equal(f.app.tasks.list()[0].status,'done');}finally{await f.close();}});
 test('malformed reporting is bounded and becomes operational failure without another visible answer',async()=>{const f=await fixture(undefined,async()=>({text:'not JSON'}));try{f.start();await f.settle();assert.equal(f.requests.length,3);assert.equal(f.app.tasks.list()[0].status,'failed');assert.equal(f.app.tasks.list()[0].runIds.length,1);assert.equal(f.app.store.messages(f.conversation.id).filter(m=>m.role==='assistant').length,1);assert.notEqual(f.app.tasks.list()[0].status,'needs_input');}finally{await f.close();}});

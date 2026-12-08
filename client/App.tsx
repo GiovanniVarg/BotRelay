@@ -22,7 +22,7 @@ import {TerminalPanel} from './TerminalPanel';
 import {allowanceSummary} from '../shared/provider-allowance';
 import {useTaskNotifications} from './useTaskNotifications';
 import {Workspace} from './Workspace';
-import { isActiveProviderId } from '../shared/types';
+import { isActiveProviderId, KEV_DEFAULT_ENDPOINT, KEV_DEFAULT_MODEL } from '../shared/types';
 import {connectionReady,connectionBillingReady} from '../shared/provider-policy';
 import { INFERENCE_STATUS, inferenceWaitingMessage } from '../shared/inference-status';
 import { useEffect, useRef, useState, type ReactNode, type FormEvent, type ClipboardEvent } from 'react';
@@ -747,9 +747,16 @@ function WorkspaceSettings({ bootstrap, api, reload, close, advanced, appearance
       </section>
       <section className="limits-section" hidden={!advanced || section !== 'limits'}>
         <div className="settings-section-header"><div><h3>Run limits</h3><p>Set time and call limits for each conversation turn. Discussion limits are set in each discussion.</p></div></div>
-        <form onSubmit={async e => { e.preventDefault(); setBusy(true); setError(''); try { await api('/settings', 'PATCH', { maxRunSeconds: settings.maxRunSeconds, maxModelCalls: settings.maxModelCalls, maxWorkSeconds: settings.maxWorkSeconds ?? 900, routingClassifier: settings.routingClassifier ?? 'openai' }); await reload(); setSaved(true); } catch (e) { setError((e as Error).message); } finally { setBusy(false); } }}>
+        <form onSubmit={async e => { e.preventDefault(); setBusy(true); setError(''); try { await api('/settings', 'PATCH', { maxRunSeconds: settings.maxRunSeconds, maxModelCalls: settings.maxModelCalls, maxWorkSeconds: settings.maxWorkSeconds ?? 900, routingClassifier: settings.routingClassifier ?? 'rules', kevEndpoint: settings.kevEndpoint, kevModel: settings.kevModel }); await reload(); setSaved(true); } catch (e) { setError((e as Error).message); } finally { setBusy(false); } }}>
           <div className="form-pair"><label>Maximum chat run time (seconds)<input type="number" min={1} max={300} required value={settings.maxRunSeconds} onChange={e => { setSaved(false); setSettings(previous => ({ ...previous, maxRunSeconds: Number(e.target.value) })); }}/><small>1–300 seconds per chat turn</small></label><label>Model call budget<input type="number" min={1} max={3} required value={settings.maxModelCalls} onChange={e => { setSaved(false); setSettings(previous => ({ ...previous, maxModelCalls: Number(e.target.value) })); }}/><small>1–3 model calls per turn</small></label></div>
-          <label>Automatic model selector<select aria-label="Automatic model selector" value={settings.routingClassifier ?? 'openai'} onChange={e => { setSaved(false); setSettings(previous => ({ ...previous, routingClassifier: e.target.value as Settings['routingClassifier'] })); }}><option value="typesafe">Jev · TypeSafe API credits</option><option value="openai">OpenAI subscription classifier</option><option value="rules">Rules · no classifier inference</option></select><small>Jev uses separate TypeSafe API credits. Manual model choices always win; unavailable Jev falls back to rules.</small></label>
+          <label>Automatic model selector<select aria-label="Automatic model selector" value={settings.routingClassifier ?? 'rules'} onChange={e => { setSaved(false); setSettings(previous => ({ ...previous, routingClassifier: e.target.value as Settings['routingClassifier'] })); }}><option value="kev">KEV · local, no API credits</option><option value="typesafe">Jev · TypeSafe API credits</option><option value="openai">OpenAI subscription classifier</option><option value="rules">Rules · no classifier inference</option></select><small>Manual model choices always win. If KEV or Jev is unavailable, Relay uses local rules.</small></label>
+          {settings.routingClassifier === 'kev' && <details className="editor-advanced">
+            <summary>KEV connection settings</summary>
+            <div className="editor-advanced-content form-pair">
+              <label>Loopback endpoint<input type="url" required maxLength={50} value={settings.kevEndpoint ?? KEV_DEFAULT_ENDPOINT} onChange={event => { setSaved(false); setSettings(previous => ({ ...previous, kevEndpoint: event.target.value })); }}/></label>
+              <label>Model name<input required maxLength={120} value={settings.kevModel ?? KEV_DEFAULT_MODEL} onChange={event => { setSaved(false); setSettings(previous => ({ ...previous, kevModel: event.target.value })); }}/></label>
+            </div>
+          </details>}
           <label className="work-time-limit">Maximum Work / Agent run time (seconds)<input type="number" min={1} max={3600} required value={settings.maxWorkSeconds ?? 900} onChange={e => { setSaved(false); setSettings(previous => ({ ...previous, maxWorkSeconds: Number(e.target.value) })); }}/><small>Agent can manage Relay without a project folder. Native project tools use the configured folder. 1–3600 seconds.</small></label>
           <div className="limits-footer"><span role="status">{saved && <><Check size={14}/>Settings saved</>}</span><button className="primary" disabled={busy} type="submit">{busy ? 'Saving…' : 'Save run limits'}</button></div>
         </form>

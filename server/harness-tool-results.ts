@@ -53,14 +53,16 @@ function exactSource(file:HarnessFile|null,content:string|null):{path:string;con
 }
 function sourceRevision(change:HarnessChange,args:Record<string,unknown>){
  if(args.revision!==undefined&&stringValue(args.revision,'revision',100,1)!==change.revision)throw new HttpError(409,'The change revision changed; inspect its current metadata before reading another source page');
- if(typeof args.offset==='number'&&args.offset>0&&args.revision===undefined)throw new HttpError(400,'Use the returned revision when requesting another source page');
+ if(typeof args.offset==='number'&&args.offset>0&&args.revision===undefined)throw new HttpError(400,'Invalid source pagination argument: revision is required at a positive offset. Use nextCall from the previous source page when present or reuse its revision. If the metadata is missing, start at offset 0.');
 }
-function sourcePage(change:HarnessChange,file:{path:string;content:string;hash:string},args:Record<string,unknown>){
+function sourcePage(change:HarnessChange,file:{path:string;content:string;hash:string},args:Record<string,unknown>,side?:'before'|'after'){
  const offset=integer(args.offset,'offset',0,0),length=integer(args.length,'length',12000,1,12000);
  if(args.hash!==undefined&&stringValue(args.hash,'hash',100,1)!==file.hash)throw new HttpError(409,'The full source file hash changed; read its current metadata before continuing');
  const content=file.content.slice(offset,offset+length),end=offset+content.length;
+ const nextOffset=end<file.content.length?end:null;
+ const nextCall=nextOffset===null?null:{name:side?'relay_change_diff':'relay_read_change',args:{changeId:change.id,path:file.path,offset:nextOffset,length,revision:change.revision,hash:file.hash,...(side?{side}:{})}};
  const lineAt=(position:number)=>1+(file.content.slice(0,position).match(/\n/g)?.length??0);
- return{changeId:change.id,revision:change.revision,path:file.path,hash:file.hash,size:Buffer.byteLength(file.content),offset,offsetUnit:'utf16',total:file.content.length,nextOffset:end<file.content.length?end:null,complete:offset===0&&end===file.content.length,startLine:lineAt(Math.min(offset,file.content.length)),endLine:lineAt(Math.min(end,file.content.length)),totalLines:lineAt(file.content.length),content};
+ return{changeId:change.id,revision:change.revision,path:file.path,hash:file.hash,size:Buffer.byteLength(file.content),offset,offsetUnit:'utf16',total:file.content.length,nextOffset,nextCall,complete:offset===0&&end===file.content.length,startLine:lineAt(Math.min(offset,file.content.length)),endLine:lineAt(Math.min(end,file.content.length)),totalLines:lineAt(file.content.length),content};
 }
 function sourceList<T>(change:HarnessChange,rows:T[],args:Record<string,unknown>,defaultLimit:number,maxLimit:number){
  const offset=integer(args.offset,'offset',0,0),limit=integer(args.limit,'limit',defaultLimit,1,maxLimit),files:T[]=[];
@@ -108,7 +110,7 @@ export async function changeSourceResult(changes:Pick<HarnessChanges,'get'|'file
    if(!file)throw new HttpError(404,'The path has no changes in this draft');
    const side=args.side===undefined?'after':args.side;if(side!=='before'&&side!=='after')throw new HttpError(400,'side must be before or after');
    const source=file[side];if(source===null&&args.hash!==undefined)throw new HttpError(409,'There is no source file hash on this side of the change');
-   result=source===null?{changeId:before.id,revision:before.revision,path:file.path,side,exists:false,hash:null,size:0,total:0,nextOffset:null,complete:true,content:null}:{...sourcePage(before,source,args),side,exists:true};
+   result=source===null?{changeId:before.id,revision:before.revision,path:file.path,side,exists:false,hash:null,size:0,total:0,nextOffset:null,nextCall:null,complete:true,content:null}:{...sourcePage(before,source,args,side),side,exists:true};
   }else{
    if(args.side!==undefined||args.length!==undefined||args.hash!==undefined)throw new HttpError(400,'Choose a path to read a before or after source page');
    const metadata=(value:{content:string;hash:string}|null)=>value===null?null:{hash:value.hash,size:Buffer.byteLength(value.content),characters:value.content.length};

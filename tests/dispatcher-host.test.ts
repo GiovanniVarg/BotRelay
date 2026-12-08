@@ -3,16 +3,17 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { request } from 'node:http';
+import { createServer, request } from 'node:http';
 import {randomUUID} from 'node:crypto';
 import { createApp } from '../server/index.js';
 import { PROVIDER_IDS } from '../server/store.js';
 import type { Agent, Message, ProviderAdapter, ProviderId, ProviderRequest, ProviderResult } from '../shared/types.js';
 import type { DispatcherSubmitResult } from '../shared/dispatcher.js';
+import type { KevConfig, KevRuntime } from '../server/kev.js';
 import {png} from './fixtures/attachment-inputs.js';
 import {requestImages} from '../server/attachment-context.js';
 
-async function fixture(options: { jev?: boolean; images?: boolean; handle?: (request: ProviderRequest, signal: AbortSignal) => Promise<ProviderResult> } = {}) {
+async function fixture(options: { jev?: boolean; images?: boolean; kevRuntime?: KevRuntime; handle?: (request: ProviderRequest, signal: AbortSignal) => Promise<ProviderResult> } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'relay-dispatcher-host-')), workspace = join(root, 'project'); await mkdir(workspace);
   const calls: ProviderRequest[] = [];
   const selectorBodies: Record<string, unknown>[] = [], key = 'synthetic-managed-dispatcher-sentinel';
@@ -28,8 +29,11 @@ async function fixture(options: { jev?: boolean; images?: boolean; handle?: (req
     const labels = Object.keys(body.questions.recipient.criteria);
     return Response.json({ model: 'jev-fixture', answers: { fit: { type: 'noul', noul: .9 }, recipient: { type: 'choice', choice: labels[0], confidence: 1, probabilities: Object.fromEntries(labels.map((label, i) => [label, i === 0 ? 1 : 0])) } }, usage: { input_tokens: 10, output_tokens: 2 } });
   }) as typeof fetch;
-  const app = createApp({ dataDir: join(root, 'data'), adapters, port: 0, taskPollMs: 60000, secretVault: vault, typesafeOptions: { fetch: fakeDecision } });
-  if (options.jev) app.store.put('integration', { id: 'typesafe', enabled: true, model: 'jev-fixture', models: [{ name: 'jev-fixture', description: 'Fixture' }], validatedAt: new Date().toISOString() });
+  const app = createApp({ dataDir: join(root, 'data'), adapters, port: 0, taskPollMs: 60000, secretVault: vault, kevRuntime: options.kevRuntime, typesafeOptions: { fetch: fakeDecision } });
+  if (options.jev) {
+    app.store.put('integration', { id: 'typesafe', enabled: true, model: 'jev-fixture', models: [{ name: 'jev-fixture', description: 'Fixture' }], validatedAt: new Date().toISOString() });
+    app.appControls.settings({ routingClassifier: 'typesafe' });
+  }
   await app.listen();
   for (const provider of PROVIDER_IDS) { app.store.saveBilling(provider, { mode: 'included', confirmed: true, automaticRouting: true, allowanceNote: '' }); app.store.saveModelPreferences(provider, { defaultModel: 'm', allowedModels: ['m'] }); }
   const first = app.store.list<Agent>('agent')[0], agent = app.store.put<Agent>('agent', { ...first, mode: 'chat', workspace, routeMode: 'claude', model: 'm' }); await app.runs.refresh();
@@ -134,6 +138,94 @@ test('real TypeSafe host scope uses redacted bounded state and the owning task/h
     assert.deepEqual(f.app.store.get('dispatcher-selection', 'redacted-host'), { id: 'redacted-host', submissionId: 'redacted-host', source: 'jev', configuredModel: 'jev-fixture', inputCharacters: JSON.stringify(decisionInput).length, inputBytes: Buffer.byteLength(JSON.stringify(decisionInput)), state: 'returned', reportedUsage: { inputTokens: 10, outputTokens: 2 } });
     await f.app.dispatcher.cancel(task.id);
   } finally { await f.close(); }
+});
+
+test('the host uses local KEV for both selectors despite stored TypeSafe credentials', async () => {
+  const readiness: KevConfig[] = [];
+  let runtimeClosed = false;
+  const f = await fixture({
+    jev: true,
+    kevRuntime: { ensureReady: async config => { readiness.push(config); }, close: () => { runtimeClosed = true; } },
+    handle: async request => ({ text: 'done', actualModel: request.model }),
+  });
+  const bodies: { model: string; state: {request: string}; questions: Record<string, {criteria?:Record<string,string>}> }[] = [];
+  let available = true;
+  let catalogRequests = 0;
+  const sidecar = createServer(async (incoming, outgoing) => {
+    assert.equal(incoming.headers.authorization, undefined);
+    outgoing.setHeader('Content-Type', 'application/json');
+    if (incoming.url === '/v1/models') {
+      catalogRequests++;
+      outgoing.end(JSON.stringify({ data: [{ id: 'kev-latest', capabilities: ['decisions'] }] }));
+      return;
+    }
+    assert.equal(incoming.url, '/v1/systemone');
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of incoming) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as typeof bodies[number];
+    bodies.push(body);
+    if (!available) { outgoing.writeHead(503).end(); return; }
+    const answers = Object.fromEntries(Object.entries(body.questions).map(([id, question]) => {
+      if (id === 'fit') return [id, { type: 'noul', noul: .95 }];
+      const keys = Object.keys(question.criteria ?? {});
+      return [id, { type: 'choice', choice: keys[0], confidence: 1, probabilities: Object.fromEntries(keys.map((key, index) => [key, index === 0 ? 1 : 0])) }];
+    }));
+    outgoing.end(JSON.stringify({ model: body.model, answers, usage: { input_tokens: 10, output_tokens: 0 } }));
+  });
+  await new Promise<void>((resolve, reject) => sidecar.once('error', reject).listen(0, '127.0.0.1', resolve));
+  try {
+    const address = sidecar.address();
+    assert.ok(address && typeof address !== 'string');
+    const origin = 'http://127.0.0.1:' + address.port;
+    const saved = await f.api('/settings', 'PATCH', { routingClassifier: 'kev', kevEndpoint: origin });
+    assert.equal(saved.status, 200, await saved.clone().text());
+    const scope = { runId: 'fixture', agentId: f.agent.id, signal: new AbortController().signal, isActive: () => true };
+    const status = await f.app.appControls.call(scope, 'relay_app_status', { section: 'kev' }, () => {});
+    assert.deepEqual(status, { endpoint: origin, model: 'kev-latest', selected: true });
+    assert.equal(catalogRequests, 0);
+    assert.equal(readiness.length, 0);
+    const check = await f.app.appControls.call(scope, 'relay_app_control', { action: 'kev.test' }, () => {});
+    assert.deepEqual(check, { endpoint: origin, model: 'kev-latest', available: true });
+    assert.equal(catalogRequests, 1);
+    f.app.store.saveBilling('cursor', { mode: 'metered', confirmed: false, automaticRouting: false, allowanceNote: '' });
+    const conversation = f.app.store.conversations(f.agent.id)[0];
+    const start = async (content: string, mode: 'auto' | 'claude') => {
+      const { run } = f.app.runs.start(f.agent, conversation.id, content, mode, mode === 'claude' ? 'm' : '', 'chat');
+      await f.app.runs.active.get(run.id)!.promise;
+      return f.app.store.get<import('../shared/types.js').Run>('run', run.id)!;
+    };
+    assert.equal((await start('Inspect ' + f.key, 'auto')).route?.classifier?.provider, 'kev');
+    assert.equal((await start('Manual selection', 'claude')).route?.strategy, 'manual');
+    assert.equal(bodies.length, 1);
+    assert.ok(Object.values(bodies[0].questions.route.criteria ?? {}).every(option => JSON.parse(option).provider !== 'cursor'));
+    const dispatch = (submissionId: string, agentId?: string) => f.api('/dispatcher/submissions', 'POST', {
+      submissionId, prompt: 'Inspect ' + f.key, ...(agentId ? { agentId } : {}),
+    });
+    const result = await (await dispatch('kev-host')).json() as DispatcherSubmitResult;
+    assert.equal(result.state, 'accepted');
+    if (result.state !== 'accepted') return;
+    assert.equal(result.receipt.selectionSource, 'kev');
+    assert.equal(bodies.length, 2);
+    assert.ok(bodies.every(body => body.model === 'kev-latest' && body.state.request === 'Inspect [redacted]'));
+    available = false;
+    const fallback = await start('Use rules on KEV failure', 'auto');
+    assert.equal(fallback.route?.strategy, 'direct');
+    assert.equal(fallback.route?.classifier, undefined);
+    const needs = await (await dispatch('kev-unavailable')).json() as DispatcherSubmitResult;
+    assert.equal(needs.state, 'needs-recipient');
+    const explicit = await (await dispatch('kev-explicit', f.agent.id)).json() as DispatcherSubmitResult;
+    assert.equal(explicit.state, 'accepted');
+    if (explicit.state === 'accepted') assert.equal(explicit.receipt.selectionSource, 'explicit');
+    assert.equal(bodies.length, 4);
+    assert.deepEqual(readiness, Array.from({ length: 5 }, () => ({ endpoint: origin, model: 'kev-latest' })));
+    assert.equal(f.selectorBodies.length, 0);
+    assert.ok(f.calls.every(call => !call.conversationId.startsWith('route-')));
+  } finally {
+    await f.close();
+    assert.equal(runtimeClosed, true);
+    sidecar.closeAllConnections();
+    await new Promise<void>(resolve => sidecar.close(() => resolve()));
+  }
 });
 test('disconnect during host selection cannot accept work and read-only lookup never replays it', async () => {
   const f = await fixture(); let release!: () => void, started!: () => void;
