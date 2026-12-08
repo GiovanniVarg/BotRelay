@@ -1,0 +1,2 @@
+# Preserve exact bytes of the integrity-pinned KEV release manifest.
+/scripts/kev-runtime-release.json -text
