@@ -61,6 +61,7 @@ test('queued automatic classifier checks routing permission while manual calls r
   for (const automatic of [true, false]) {
     const f = await fixture(); const gates = occupy(f.app.scheduler);
     try {
+      f.app.store.saveSettings({ ...f.app.store.settings(), routingClassifier: 'openai' });
       f.app.store.put('agent', { ...f.lead, routeMode: automatic ? 'auto' : 'openai', model: automatic ? '' : 'm1' });
       const { run } = f.app.delegations.accept(f.room.id, 'Design a fixture');
       await until(() => f.app.scheduler.queuedCount === 1);
@@ -156,6 +157,7 @@ test('Cursor Auto with a workspace rejects a native assignment before worker dis
 test('Auto mode still resolves from the lead assignment and excludes Cursor for tool work without routing private context', async () => {
   const f = await fixture(); const workspace = join(f.root, 'project'); await mkdir(workspace);
   try {
+    f.app.store.saveSettings({ ...f.app.store.settings(), routingClassifier: 'openai' });
     f.app.store.put('agent', { ...f.worker, routeMode: 'auto', model: '', mode: 'auto', workspace, instructions: 'WORKER PRIVATE', memory: 'WORKER MEMORY' });
     f.task('Architect and implement src/fixture.ts');
     const { run } = f.app.delegations.accept(f.room.id, 'Discuss options'); await f.app.delegations.active.get(run.id)?.promise;
@@ -249,6 +251,7 @@ test('unknown auto-worker classifier cleanup restores only its actual provider e
   const f = await fixture();
   f.app.store.put('agent', { ...f.worker, routeMode: 'auto', model: '' }); f.failWorkerClassifier();
   try {
+    f.app.store.saveSettings({ ...f.app.store.settings(), routingClassifier: 'openai' });
     const { run } = f.app.delegations.accept(f.room.id, 'Fixture'); await f.app.delegations.active.get(run.id)?.promise;
     const final = f.app.store.get<any>('group-run', run.id);
     assert.equal(final.status, 'interrupted'); assert.equal(final.delegations[0].status, 'interrupted');

@@ -161,6 +161,7 @@ for (const boundary of ['scheduler', 'native'] as const) {
       return {text: request.usagePurpose === 'routing-classifier' ? '{"provider":"openai","model":"m","reason":"Selected"}' : 'The revised security design is ready for review.'};
     });
     try {
+      f.store.saveSettings({ ...f.store.settings(), routingClassifier: 'openai' });
       for (const agent of f.agents) f.store.put('agent', {...agent, routeMode: 'auto', model: ''});
       if (boundary === 'scheduler') {f.runs.adapters = scheduleAdapters(f.runs.adapters, scheduler); occupied = scheduler.run(undefined, new AbortController().signal, () => release.promise);}
       const accepted = f.groups.accept(f.room.id, 'Security architecture audit tradeoff.', undefined, 1, 'smart');
@@ -176,5 +177,5 @@ for (const boundary of ['scheduler', 'native'] as const) {
 for (const shape of ['replacement', 'same-error'] as const) test(`unknown classifier cleanup (${shape}) after a supersession guard still interrupts without rerouting`, async () => {
   const entered = gate(), release = gate(); let attempts = 0;
   const f = await fixture(async (_request, _emit, _signal, beforeDispatch) => {attempts++; entered.resolve(); await release.promise; try {beforeDispatch?.();} catch (error) {throw Object.assign(shape === 'same-error' ? error as Error : new Error('Owned cleanup remains unconfirmed.'), {code: 'PROVIDER_OUTCOME_UNKNOWN'});} return {text: 'Unexpected.'};});
-  try {for (const agent of f.agents) f.store.put('agent', {...agent, routeMode: 'auto', model: ''}); const accepted = f.groups.accept(f.room.id, 'Security architecture audit tradeoff.', undefined, 1, 'smart'); await entered.promise; await replyToRun({runs: f.runs, store: f.store, groups: f.groups}, accepted.run.id, 'NEW_GUIDANCE: revise the security design.'); release.resolve(); const run = await settled(f, accepted.run.id); assert.equal(run.status, 'interrupted'); assert.equal(attempts, 1); assert.equal(run.pendingGuidance, true); assert.equal(f.store.groupMessages(f.room.id).filter(message => message.role === 'assistant').length, 0);} finally {release.resolve(); await f.close();}
+  try {f.store.saveSettings({ ...f.store.settings(), routingClassifier: 'openai' }); for (const agent of f.agents) f.store.put('agent', {...agent, routeMode: 'auto', model: ''}); const accepted = f.groups.accept(f.room.id, 'Security architecture audit tradeoff.', undefined, 1, 'smart'); await entered.promise; await replyToRun({runs: f.runs, store: f.store, groups: f.groups}, accepted.run.id, 'NEW_GUIDANCE: revise the security design.'); release.resolve(); const run = await settled(f, accepted.run.id); assert.equal(run.status, 'interrupted'); assert.equal(attempts, 1); assert.equal(run.pendingGuidance, true); assert.equal(f.store.groupMessages(f.room.id).filter(message => message.role === 'assistant').length, 0);} finally {release.resolve(); await f.close();}
 });

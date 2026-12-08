@@ -105,6 +105,7 @@ test('Agent routing keeps app-only Cursor separate from native access and never 
     throw new Error('Temporary network failure after tool use');
   });
   try {
+    f.store.saveSettings({ ...f.store.settings(), routingClassifier: 'openai' });
     const direct = f.runs.accept(f.agent, f.conversation.id, 'hello', 'cursor', 'm1');
     assert.equal((await finished(f.runs, direct.run.id)).status, 'failed');
     assert.equal(seen[0].request.mode, 'chat'); assert.equal(seen[0].request.workspace, undefined);

@@ -170,6 +170,7 @@ test('redactSecrets strips short-numeric-id bot tokens too', () => assert.equal(
 test('Work badge retains chat routing failure and never starts the work adapter', async () => {
   const f = await setup();
   try {
+    f.store.saveSettings({ ...f.store.settings(), routingClassifier: 'openai' });
     f.store.saveBilling('openai', included);
     f.store.put('agent', { ...f.agent, workspace: f.ws, mode: 'work', routeMode: 'auto' });
     f.runs.adapters.openai.stream = async request => {

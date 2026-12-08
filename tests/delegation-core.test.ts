@@ -67,6 +67,7 @@ test('lead dispatches distinct bot assignments through Herdr, joins dependencies
 test('delegation routing classifier dispatches are accounted separately from inference',async()=>{
  const f=await fixture();
  try{
+  f.store.saveSettings({...f.store.settings(),routingClassifier:'openai'});
   f.store.put('agent',{...f.lead,routeMode:'auto'});
   const {run}=f.engine.accept(f.room.id,'Research and audit this complex architecture');
   await f.finish(run.id);

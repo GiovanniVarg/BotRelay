@@ -101,6 +101,7 @@ test('classifier and fallback calls revalidate permissions and share both reply 
   let change = () => {}; const seen: ProviderRequest[] = [];
   const f = await fixture(adapters(async (_provider, request) => { seen.push(request); change(); return { text: '{"provider":"openai","model":"gpt-6-astra","reason":"Review"}', actualModel: request.model }; }));
   try {
+    f.store.saveSettings({ ...f.store.settings(), routingClassifier: 'openai' });
     for (const agent of f.agents.slice(0, 2)) f.store.put('agent', { ...agent, routeMode: 'auto' });
     const room = roundtable(f.groups,f.agents.slice(0, 2).map(agent => agent.id)); change = () => f.store.saveModelPreferences('openai', { defaultModel: '', allowedModels: ['gpt-6-luna'] });
     const accepted = f.groups.accept(room.id, 'Audit the architecture', 1); const run = await finished(f.groups, accepted.run.id);
@@ -185,6 +186,7 @@ test('classifier and transient fallback cannot exceed the aggregate thirty-call 
     if (provider === 'openai') throw new Error('Temporary overload'); return { text: 'Recovered contribution', actualModel: request.model };
   }));
   try {
+    f.store.saveSettings({ ...f.store.settings(), routingClassifier: 'openai' });
     for (const agent of f.agents) f.store.put('agent', { ...agent, routeMode: 'auto' });
     const room = roundtable(f.groups,f.agents.map(agent => agent.id)); const accepted = f.groups.accept(room.id, 'Audit this design', 3); const run = await finished(f.groups, accepted.run.id);
     assert.equal(run.status, 'failed'); assert.equal(run.maxModelCalls, 30); assert.equal(run.modelCalls, 30); assert.equal(calls, 30); assert.equal(run.completedReplies, 10); assert.equal(run.totalReplies, 15); assert.match(run.error!, /budget/);
@@ -305,6 +307,7 @@ test('moderated aggregate cap includes control classifiers and fallbacks and res
     if (provider === 'openai') throw new Error('Temporary overload'); return { text: 'One focused consideration.', actualModel: request.model };
   }));
   try {
+    f.store.saveSettings({ ...f.store.settings(), routingClassifier: 'openai' });
     for (const agent of f.agents.slice(0, 2)) f.store.put('agent', { ...agent, routeMode: 'auto' }); speakerId = f.agents[1].id;
     const room = f.groups.create(f.agents.slice(0, 2).map(agent => agent.id)); const accepted = f.groups.accept(room.id, 'Audit this architecture', undefined, 6); const run = await finished(f.groups, accepted.run.id);
     assert.equal(run.status, 'failed'); assert.equal(run.maxModelCalls, 30); assert.equal(run.modelCalls, 29); assert.equal(run.moderatorCalls, 14); assert.equal(calls, 29); assert.equal(decisions, 5); assert.equal(run.completedReplies, 5); assert.match(run.error!, /speaker reply could not be reserved/);
@@ -319,7 +322,7 @@ test('maxReplies ends moderation without an extra decision and each step honors 
     return { text: 'Another focused contribution.' };
   }));
   try {
-    f.store.saveSettings({ ...f.store.settings(), maxModelCalls: 1 }); for (const agent of f.agents.slice(0, 2)) f.store.put('agent', { ...agent, routeMode: 'auto' }); speakerId = f.agents[1].id;
+    f.store.saveSettings({ ...f.store.settings(), routingClassifier: 'openai', maxModelCalls: 1 }); for (const agent of f.agents.slice(0, 2)) f.store.put('agent', { ...agent, routeMode: 'auto' }); speakerId = f.agents[1].id;
     const room = f.groups.create(f.agents.slice(0, 2).map(agent => agent.id)); const accepted = f.groups.accept(room.id, 'Audit this architecture', undefined, 15); const run = await finished(f.groups, accepted.run.id);
     assert.equal(run.status, 'complete'); assert.equal(run.completedReplies, 15); assert.equal(run.totalReplies, 15); assert.equal(run.modelCalls, 30); assert.equal(run.moderatorCalls, 15); assert.equal(decisions, 15);
   } finally { await f.close(); }
@@ -338,6 +341,7 @@ test('the final two aggregate calls suppress routing classifiers and reserve one
     return { text: 'One focused contribution.', actualModel: request.model };
   }));
   try {
+    f.store.saveSettings({ ...f.store.settings(), routingClassifier: 'openai' });
     for (const agent of f.agents.slice(0, 2)) f.store.put('agent', { ...agent, routeMode: 'auto' });
     peerId = f.agents[1].id; manualId = f.agents[2].id;
     const room = f.groups.create(f.agents.slice(0, 3).map(agent => agent.id)); const accepted = f.groups.accept(room.id, 'Audit the architecture', undefined, 6); const run = await finished(f.groups, accepted.run.id);

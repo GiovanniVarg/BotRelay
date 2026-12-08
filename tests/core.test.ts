@@ -174,6 +174,7 @@ test('classifier shares the three-call budget with execution and one eligible es
     return { text: 'Recovered after the only fallback', actualModel: request.model };
   }));
   try {
+    f.store.saveSettings({ ...f.store.settings(), routingClassifier: 'openai' });
     const result = f.runs.accept(f.agent, f.conversation.id, 'Audit this architecture', 'auto', ''); assert.equal((await finished(f.runs, result.run.id)).status, 'complete');
     assert.deepEqual(seen, [{ provider: 'openai', classifier: true }, { provider: 'openai', classifier: false }, { provider: 'claude', classifier: false }]);
   } finally { await f.close(); }
@@ -307,6 +308,7 @@ test('enabled models and subscription defaults constrain manual, direct, classif
     return { text: 'Enabled model output', actualModel: request.model };
   }));
   try {
+    f.store.saveSettings({ ...f.store.settings(), routingClassifier: 'openai' });
     f.store.saveModelPreferences('openai', { defaultModel: 'gpt-6-astra', allowedModels: ['gpt-6-astra'] }); f.store.saveModelPreferences('claude', { defaultModel: '', allowedModels: [] });
     assert.throws(() => f.runs.accept(f.agent, f.conversation.id, 'Hi', 'openai', 'gpt-6-luna'), /disabled/);
     const direct = f.runs.accept(f.agent, f.conversation.id, 'Hi', 'auto', ''); assert.equal((await finished(f.runs, direct.run.id)).route?.model, 'gpt-6-astra');
@@ -388,6 +390,7 @@ test('Cursor enabled models participate in classifier and fallback while unsafe 
     return { text: 'Cursor allowed output', actualModel: request.model };
   }));
   try {
+    f.store.saveSettings({ ...f.store.settings(), routingClassifier: 'openai' });
     f.store.saveBilling('cursor', included); f.store.saveModelPreferences('cursor', { defaultModel: 'cursor-fixed-test', allowedModels: ['cursor-fixed-test'] });
     f.store.saveBilling('claude', { ...included, automaticRouting: false });
     const complex = f.runs.accept(f.agent, f.conversation.id, 'Audit this design', 'auto', ''); const classified = await finished(f.runs, complex.run.id); assert.equal(classified.status, 'complete'); assert.equal(classified.route?.provider, 'cursor'); assert.equal(classified.route?.strategy, 'classifier');
